@@ -63,6 +63,7 @@ jobs:
           python -I tests/test_stage31_mapping_contract.py "$W"
           python -I tests/test_consolidated_symmetry.py "$W"
           python -I tests/test_curvature_relief.py "$W"
+          python -I tests/test_spline_tubes.py "$W"
           python -I tests/test_distortion.py
           # Development regression mode: existing defects remain visible.
           # A separate --strict run rejects known pre-existing UV defects.
