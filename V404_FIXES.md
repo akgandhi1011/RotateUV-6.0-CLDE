@@ -269,3 +269,84 @@ directory. A renamed or deleted fixture therefore kept being tested from a
 stale file indefinitely, with a baseline entry protecting it. Found while
 removing the discarded procedural tank, which stayed in the corpus after its
 generator was gone. The generator now deletes meshes it no longer produces.
+
+----------------------------------------------------------------------
+
+## V4.0.4.4 - splines: exit 9, and the planner that was missing
+
+Reported from 3ds Max: a spline converted to editable poly, Unwrap applied,
+Auto Seam pressed, and the worker refused with exit code 9:
+
+    Native polygon topology conflict: 1 seam edges lie on internal
+    triangulation diagonals. No seam file was produced.
+
+Reproduced exactly on the reported mesh. Two separate faults, one hiding the
+other.
+
+### Fault 1 - the planner routed a seam through a quad
+
+The offending edge was 7-29, and it is the DIAGONAL of quad (7, 28, 29, 9). The
+worker triangulates native polygons on the way in, and every path search then
+treated those diagonals as ordinary edges. Unwrap UVW has no such edge, so the
+seam could never be selected, and the guard correctly refused rather than emit a
+seam network the caller cannot apply.
+
+Fixed where the edges are built, not where they are used: `buildTopo` now leaves
+triangulation diagonals out of `vertexEdges`. All nine path searches in this file
+walk that list, so one change covers every one of them and any pass added later
+inherits the rule automatically. `t.edges` still holds every edge, because face
+adjacency, dihedral angles and region boundaries are computed from the
+triangulation and must stay complete.
+
+A triangle-only OBJ sets `hasNgons=false` and is untouched: 35 of 35 existing
+corpus meshes byte-identical.
+
+### Fault 2 - a bent spline had no planner at all
+
+With the crash fixed, the straight spline came out right by luck: it has an axis,
+so `tryAxialStandardAssist` claimed it and gave 3 charts with both caps cut. The
+bent one has no axis, fell through to the sphere planner, and was far worse than
+the error:
+
+                  charts  stretch   overlaps
+    before            2   1131.85        195
+    after             6      8.32          0
+
+So `trySweptTubeCaps` was added. It keys on topology, not geometry, which is what
+makes it hold for any profile, any amount of bend and any segment count: in the
+SOURCE polygon graph a swept tube is a quad grid closed by one cap at each end,
+so every cap-rim vertex has valence 3 - two ring edges and one longitudinal - and
+every other vertex has valence 4. The valence-3 vertices form exactly two closed
+loops. Those loops are the seams, plus one longitudinal run between them, which
+opens the wall into a rectangle and leaves each cap a disk.
+
+That is exactly what was asked for: one loop seam, both end caps cut. Verified on
+the reported meshes - all 48 cap-rim edges seamed, one longitudinal run per
+object, and every seam a real source edge.
+
+It is tried after the existing recognisers, so nothing that already matched can
+reach it. 35 of 35 corpus meshes byte-identical.
+
+### Reference meshes are no longer triangulated
+
+`build_corpus` was triangulating everything in `tests/primitives/`, which erased
+the n-gon caps and cleared `hasNgons` - so the corpus entry for a reported mesh
+tested something other than the mesh that was reported. They are now copied
+verbatim. The evaluator reads polygons directly.
+
+### Known defect: ref_spline_bend, 9 UV overlaps
+
+Recorded, not waived. The wall of a sharply bent tube, opened by a single
+longitudinal seam, is one long strip that curls in the plane and crosses itself.
+Zero foldovers, zero non-disk charts, stretch 2.53 - the parameterisation is
+sound, the outline laps itself. It is the same class as the two asset charts
+already carried, and it is inherent to cutting one longitudinal seam rather than
+several, which is what was asked for. `ref_spline_curvy`, far longer and far more
+curved, has none.
+
+### Verification
+
+  - 35 of 35 previously existing corpus meshes byte-identical
+  - all three reported meshes committed to `tests/primitives/`; corpus is now 40
+  - every repo test passes, including both native-polygon contract tests
+  - results bit-identical under GCC and clang, and across repeated runs

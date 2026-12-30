@@ -10,7 +10,7 @@ stopped being obvious which script was the live one. The version lives inside
 the file and in git history; the filename stays put so that "run Unfold_UV.ms"
 is true forever and the update procedure below never changes.
 
-Current contents: Unfold UV V5.8.1 integrated with native AutoSeam V4.0.4.
+Current contents: Unfold UV V5.8.1 integrated with native AutoSeam V4.0.4.4.
 
 ## Install
 
@@ -114,3 +114,22 @@ for a script name that no longer exists. The installer warns when it finds one.
 Older release notes in the repository root describe the state of the project at
 earlier versions and name files that have since been removed. That is what they
 are for; they are history, not instructions.
+
+## Before you commit a script change
+
+    python -I tools/msqa.py optional_maxscripts/Unfold_UV.ms
+
+CI runs the same command on all four MaxScript files and fails on a hard error.
+It exists because nothing else in this repository ever looks inside a .ms: CI
+cannot run 3ds Max, so without it a stray bracket ships and Max reports the
+fault where the file runs out rather than where the bracket opened. On a
+230,000-character script those are thousands of lines apart.
+
+Only errors fail the build. The style findings - api-in-loop, silent-catch,
+linear-search - are long-standing and informational, so a clean run still
+prints a summary with large counts.
+
+It checks balance with awareness of strings and comments, so a paren inside a
+quoted string or a comment is not miscounted. It will not catch a logic error
+or a misspelled property name; it catches the class of mistake that stops a
+script evaluating at all.

@@ -40,6 +40,7 @@ Usage:
 import json
 import math
 import os
+import shutil
 import random
 import subprocess
 import sys
@@ -275,7 +276,12 @@ def build_corpus(primitives_script=None, asset_src=None):
         for fn in sorted(os.listdir(primdir)):
             if fn.endswith(".obj"):
                 dst = os.path.join(OUT, "ref_" + fn)
-                triangulate_obj(os.path.join(primdir, fn), dst)
+                # Copied verbatim, NOT triangulated. These meshes exist to test
+                # what 3ds Max actually hands the worker, and for a native
+                # polygon export that includes the n-gon end caps. Triangulating
+                # here would erase them, clear hasNgons, and quietly test a
+                # different mesh than the one that was reported.
+                shutil.copyfile(os.path.join(primdir, fn), dst)
                 made.append(("primitive", "ref_" + fn[:-4], dst))
 
     # --- production asset ---------------------------------------------------

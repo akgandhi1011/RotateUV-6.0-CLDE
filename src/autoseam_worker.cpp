@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-#define RUV_AUTOSEAM_VERSION "4.0.4-optionA-rc1"
+#define RUV_AUTOSEAM_VERSION "4.0.4.4-optionA-rc1"
 // Build switch: repair every path, or only the unrecognized fallback.
 #ifndef RUV_DISK_REPAIR_ALL
 #define RUV_DISK_REPAIR_ALL 1
@@ -171,6 +171,9 @@ struct EdgeInfo {
     double length=0.0;
     double dihedralDeg=0.0;
     bool openBoundary=false;
+    // Set only for a native-polygon mesh: this edge came from triangulating an
+    // n-gon and has no counterpart in the caller's polygon topology.
+    bool triangulationDiagonal=false;
 };
 struct MeshTopo {
     std::vector<Vec3> faceNormal;
@@ -193,6 +196,25 @@ static MeshTopo buildTopo(const ObjMesh&m){
     t.vertexEdges.resize(m.vertices.size()+1);
     for(auto&kv:t.edges){auto&e=kv.second;Vec3 a=m.vertices[e.key.a-1],b=m.vertices[e.key.b-1];e.length=len(b-a);edgeSum+=e.length;edgeCount++;
         e.openBoundary=(e.faces.size()==1); if(e.faces.size()==2){double c=clampd(dot(t.faceNormal[e.faces[0]],t.faceNormal[e.faces[1]]),-1.0,1.0);e.dihedralDeg=std::acos(c)*57.2957795130823208768;} else e.dihedralDeg=180.0;
+        // A native-polygon mesh is triangulated on the way in, and the diagonals
+        // that creates do not exist in the caller's Unwrap UVW topology, so a
+        // seam cannot be placed on one. Every path search in this file walks
+        // vertexEdges, so leaving the diagonals out of it is what stops a route
+        // from using one - a single place rather than nine traversal sites, and
+        // the only way to be sure a pass added later inherits the rule.
+        //
+        // t.edges keeps every edge, including the diagonals, because face
+        // adjacency, dihedral angles and region boundaries are all computed from
+        // the triangulation and must stay complete.
+        //
+        // A triangle-only OBJ sets hasNgons=false and sourceEdges is not
+        // consulted, so nothing about it changes.
+        if(m.hasNgons &&
+           !m.sourceEdges.count(std::make_pair(std::min(e.key.a,e.key.b),
+                                               std::max(e.key.a,e.key.b)))){
+            e.triangulationDiagonal=true;
+            continue;
+        }
         t.vertexEdges[e.key.a].push_back(e.key);t.vertexEdges[e.key.b].push_back(e.key);
     }
     if(edgeCount>0) t.avgEdge=edgeSum/edgeCount; return t;
@@ -1870,6 +1892,144 @@ static int relieveClosedBags(const ObjMesh&m,const MeshTopo&t,
 
 #include "rounded_box_seams.h"
 
+// A profile swept along a spline: the shape a 3ds Max spline becomes when it is
+// given a thickness and converted to an editable poly.
+//
+// No axis of revolution exists once the spline bends, so tryAxialStandardAssist
+// cannot see it and a bent one fell through to the sphere planner. That put a
+// single meridian on it, left both end caps joined to the wall, and measured
+// 1131x stretch with 195 overlaps on a real spline from the field.
+//
+// What it does have is an exact topological signature, which holds whatever the
+// profile is, however the spline bends and at any segment count: the mesh is a
+// quad grid closed by one cap at each end. In the SOURCE polygon graph, every
+// vertex on a cap rim has valence 3 - two ring edges and one longitudinal - and
+// every other vertex has valence 4. The valence-3 vertices form exactly two
+// closed loops, and those loops are the seams an artist would cut.
+//
+// So the seams are both rims plus one longitudinal run between them, which
+// opens the wall into a rectangle and leaves each cap a disk: three charts.
+// That is what a straight tube already got from the axial planner by having an
+// axis, and it is what the user asked for by hand.
+static bool trySweptTubeCaps(const ObjMesh&m,const MeshTopo&t,
+                             const std::vector<int>&comp,std::set<EdgeKey>&cuts)
+{
+    std::unordered_set<int> cf(comp.begin(),comp.end());
+    // Work in the source polygon graph. On a triangulated input that is every
+    // edge; on native polygons the triangulation diagonals are excluded, and
+    // counting them would turn every quad corner into valence 5 or 6 and hide
+    // the signature completely.
+    std::set<EdgeKey> src;
+    for(int fi:comp){
+        const auto&f=m.faces[fi];
+        for(int k=0;k<3;k++){
+            EdgeKey e(f.c[k].v,f.c[(k+1)%3].v);
+            auto it=t.edges.find(e);
+            if(it==t.edges.end()||it->second.triangulationDiagonal) continue;
+            src.insert(e);
+        }
+    }
+    if(src.size()<12) return false;
+
+    std::unordered_map<int,std::vector<int>> adj;
+    for(const auto&e:src){ adj[e.a].push_back(e.b); adj[e.b].push_back(e.a); }
+    std::vector<int> rim;
+    for(const auto&kv:adj){
+        const size_t d=kv.second.size();
+        if(d==3) rim.push_back(kv.first);
+        else if(d!=4) return false;          // not a clean swept grid
+    }
+    if(rim.size()<6) return false;
+    std::unordered_set<int> rimSet(rim.begin(),rim.end());
+
+    // Each rim vertex must have exactly two rim neighbours, or the valence-3
+    // vertices are scattered detail rather than two clean rings.
+    std::unordered_map<int,std::vector<int>> rimAdj;
+    for(int v:rim){
+        for(int o:adj[v]) if(rimSet.count(o)) rimAdj[v].push_back(o);
+        if(rimAdj[v].size()!=2) return false;
+    }
+    // Exactly two closed loops.
+    std::vector<std::vector<int>> loops;
+    std::unordered_set<int> seen;
+    for(int v:rim){
+        if(seen.count(v)) continue;
+        std::vector<int> loop; int cur=v,prev=-1;
+        while(true){
+            loop.push_back(cur); seen.insert(cur);
+            int nxt=-1;
+            for(int o:rimAdj[cur]) if(o!=prev){ nxt=o; break; }
+            if(nxt<0) return false;
+            if(nxt==v) break;
+            if(seen.count(nxt)) return false;   // figure-of-eight, not a ring
+            prev=cur; cur=nxt;
+        }
+        if(loop.size()<3) return false;
+        loops.push_back(std::move(loop));
+        if(loops.size()>2) return false;
+    }
+    if(loops.size()!=2) return false;
+    if(loops[0].size()!=loops[1].size()) return false;   // swept, so same profile
+
+    std::set<EdgeKey> trial=cuts;
+    std::set<EdgeKey> rimEdges;
+    for(const auto&loop:loops)
+        for(size_t i=0;i<loop.size();++i){
+            EdgeKey e(loop[i],loop[(i+1)%loop.size()]);
+            if(!src.count(e)) return false;
+            rimEdges.insert(e); trial.insert(e);
+        }
+
+    // One longitudinal run from one rim to the other, shortest over source
+    // edges and never along a rim, so the wall opens into a rectangle.
+    std::unordered_set<int> target(loops[1].begin(),loops[1].end());
+    std::unordered_map<int,double> dist;
+    std::unordered_map<int,std::pair<int,EdgeKey>> parent;
+    using Q=std::pair<double,int>;
+    std::priority_queue<Q,std::vector<Q>,std::greater<Q>> pq;
+    const int start=loops[0][0];
+    dist[start]=0.0; pq.push({0.0,start});
+    int finish=-1;
+    while(!pq.empty()){
+        auto [cd,v]=pq.top(); pq.pop();
+        auto dit=dist.find(v);
+        if(dit==dist.end()||cd!=dit->second) continue;
+        if(target.count(v)){ finish=v; break; }
+        for(int o:adj[v]){
+            EdgeKey e(v,o);
+            if(rimEdges.count(e)) continue;
+            auto it=t.edges.find(e);
+            if(it==t.edges.end()) continue;
+            const double nd=cd+it->second.length;
+            auto jt=dist.find(o);
+            if(jt==dist.end()||nd<jt->second){ dist[o]=nd; parent[o]={v,e}; pq.push({nd,o}); }
+        }
+    }
+    if(finish<0) return false;
+    int cur=finish; size_t guard=0;
+    while(cur!=start){
+        auto jt=parent.find(cur);
+        if(jt==parent.end()) return false;
+        trial.insert(jt->second.second);
+        cur=jt->second.first;
+        if(++guard>src.size()) return false;
+    }
+
+    // Three charts - wall and two caps - each a disk, or this is not the shape
+    // the signature claimed and the component goes to the next planner.
+    const auto regions=faceRegionsAfterCuts(m,t,cf,trial);
+    if(regions.size()!=3) return false;
+    for(const auto&reg:regions){
+        long long chi=0; int lo=0;
+        regionCutTopology(m,t,reg,trial,chi,lo);
+        if(chi!=1||lo!=1) return false;
+    }
+    cuts.swap(trial);
+    diag("swept-tube: 2 cap rims of "+std::to_string(loops[0].size())+
+         " + 1 longitudinal run, 3 charts");
+    return true;
+}
+
 static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&comp,const Profile&p){
     std::set<EdgeKey> structured;
     std::set<EdgeKey> protectedEdges;
@@ -1899,6 +2059,7 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     // Hard-surface recognition precedes the generic smooth genus-0 meridian so rounded
     // boxes are not mistaken for spheres merely because they have no sharp creases.
     if(!matched && (matched=tryHardSurfaceIdealNet(m,t,comp,p,structured))) path="hard-surface-net";
+    if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured))) path="swept-tube";
     if(!matched && (matched=trySphereMeridian(m,t,comp,structured))) path="sphere-meridian";
     diag("component faces="+std::to_string(comp.size())+
          " sharpFrac="+std::to_string(sharpFrac)+

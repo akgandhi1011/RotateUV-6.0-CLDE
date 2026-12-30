@@ -245,6 +245,36 @@
     "recorded_stretch": 1.0,
     "seams": 25
   },
+  "ref_spline_bend": {
+    "ceiling": 2.7845,
+    "charts": 3,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 9,
+    "min_charts": 3,
+    "recorded_stretch": 2.5314,
+    "seams": 32
+  },
+  "ref_spline_curvy": {
+    "ceiling": 1.9774,
+    "charts": 3,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "min_charts": 3,
+    "recorded_stretch": 1.7976,
+    "seams": 65
+  },
+  "ref_spline_straight": {
+    "ceiling": 3.0056,
+    "charts": 3,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "min_charts": 3,
+    "recorded_stretch": 2.7324,
+    "seams": 30
+  },
   "rounded_N1": {
     "ceiling": 1.5,
     "charts": 6,
