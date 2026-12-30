@@ -350,3 +350,26 @@ curved, has none.
   - all three reported meshes committed to `tests/primitives/`; corpus is now 40
   - every repo test passes, including both native-polygon contract tests
   - results bit-identical under GCC and clang, and across repeated runs
+
+----------------------------------------------------------------------
+
+## V4.0.4.5 - splines: one straight seam line (corrects V4.0.4.4)
+
+V4.0.4.4 removed the exit 9 error but its spline seams were wrong, and the
+notes above that call them correct are wrong too. The run between the caps was
+a shortest path, which cuts round the tube at every bend, and the curvature
+relief pass then added side branches. One-corner splines never reached the
+spline planner: the axial planner took them first.
+
+Now the seam follows one edge line of the sweep, ring to ring, starting at the
+profile's first vertex. No relief slits are added. Bent tubes are recognised
+before the axial planner; straight cylinders and boxes keep their old planners.
+Splines without caps are supported.
+
+The result equals, edge for edge, the seams stored in the UVs of the artist's
+reference file. The 9 overlaps recorded for ref_spline_bend were caused by the
+zigzag seam, not inherent, and are gone. ref_spline_curvy max stretch is 2.50
+rather than 1.80, because the lower figure was bought with side cuts.
+
+tests/test_spline_tubes.py checks exact seam edges, not chart counts.
+Triangulated spline exports are not recognised; the tool exports polygons.

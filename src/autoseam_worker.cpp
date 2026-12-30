@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-#define RUV_AUTOSEAM_VERSION "4.0.4.4-optionA-rc1"
+#define RUV_AUTOSEAM_VERSION "4.0.4.5-optionA-rc1"
 // Build switch: repair every path, or only the unrecognized fallback.
 #ifndef RUV_DISK_REPAIR_ALL
 #define RUV_DISK_REPAIR_ALL 1
@@ -1912,7 +1912,8 @@ static int relieveClosedBags(const ObjMesh&m,const MeshTopo&t,
 // That is what a straight tube already got from the axial planner by having an
 // axis, and it is what the user asked for by hand.
 static bool trySweptTubeCaps(const ObjMesh&m,const MeshTopo&t,
-                             const std::vector<int>&comp,std::set<EdgeKey>&cuts)
+                             const std::vector<int>&comp,std::set<EdgeKey>&cuts,
+                             bool bentOnly)
 {
     std::unordered_set<int> cf(comp.begin(),comp.end());
     // Work in the source polygon graph. On a triangulated input that is every
@@ -1972,53 +1973,73 @@ static bool trySweptTubeCaps(const ObjMesh&m,const MeshTopo&t,
     if(loops[0].size()!=loops[1].size()) return false;   // swept, so same profile
 
     std::set<EdgeKey> trial=cuts;
-    std::set<EdgeKey> rimEdges;
     for(const auto&loop:loops)
         for(size_t i=0;i<loop.size();++i){
             EdgeKey e(loop[i],loop[(i+1)%loop.size()]);
             if(!src.count(e)) return false;
-            rimEdges.insert(e); trial.insert(e);
+            trial.insert(e);
         }
 
-    // One longitudinal run from one rim to the other, shortest over source
-    // edges and never along a rim, so the wall opens into a rectangle.
-    std::unordered_set<int> target(loops[1].begin(),loops[1].end());
-    std::unordered_map<int,double> dist;
-    std::unordered_map<int,std::pair<int,EdgeKey>> parent;
-    using Q=std::pair<double,int>;
-    std::priority_queue<Q,std::vector<Q>,std::greater<Q>> pq;
-    const int start=loops[0][0];
-    dist[start]=0.0; pq.push({0.0,start});
-    int finish=-1;
-    while(!pq.empty()){
-        auto [cd,v]=pq.top(); pq.pop();
-        auto dit=dist.find(v);
-        if(dit==dist.end()||cd!=dit->second) continue;
-        if(target.count(v)){ finish=v; break; }
-        for(int o:adj[v]){
-            EdgeKey e(v,o);
-            if(rimEdges.count(e)) continue;
-            auto it=t.edges.find(e);
-            if(it==t.edges.end()) continue;
-            const double nd=cd+it->second.length;
-            auto jt=dist.find(o);
-            if(jt==dist.end()||nd<jt->second){ dist[o]=nd; parent[o]={v,e}; pq.push({nd,o}); }
+    // One longitudinal run, following a single edge line of the sweep from ring
+    // to ring. It must NOT be a shortest path: on a bend the shortest route cuts
+    // round the tube to the inside of the corner, which gives a zigzag seam.
+    // Peel the grid one profile ring at a time; every vertex has exactly one
+    // neighbour in the next ring, and that neighbour is its line's next vertex.
+    const size_t N=loops[0].size();
+    std::unordered_map<int,int> ringOf;
+    std::vector<std::vector<int>> strands;
+    for(int v:loops[0]){ ringOf[v]=0; strands.push_back({v}); }
+    const std::unordered_set<int> target(loops[1].begin(),loops[1].end());
+    for(int ring=1;;++ring){
+        std::vector<int> next;
+        std::unordered_set<int> unique;
+        for(const auto&line:strands){
+            int found=-1,count=0;
+            for(int o:adj[line.back()]) if(!ringOf.count(o)){ found=o; ++count; }
+            if(count!=1||!unique.insert(found).second) return false;
+            next.push_back(found);
         }
+        size_t onTarget=0;
+        for(size_t k=0;k<N;++k){
+            ringOf[next[k]]=ring; strands[k].push_back(next[k]);
+            onTarget+=target.count(next[k]);
+        }
+        if(onTarget==N) break;
+        if(onTarget!=0) return false;
     }
-    if(finish<0) return false;
-    int cur=finish; size_t guard=0;
-    while(cur!=start){
-        auto jt=parent.find(cur);
-        if(jt==parent.end()) return false;
-        trial.insert(jt->second.second);
-        cur=jt->second.first;
-        if(++guard>src.size()) return false;
+    if(ringOf.size()!=adj.size()) return false;
+
+    // A straight prism is also a swept grid, but cylinders and segmented boxes
+    // already have verified planners. Leave those to them on the early call.
+    if(bentOnly){
+        bool bent=false;
+        for(const auto&line:strands){
+            const Vec3 d=norm(m.vertices[line.back()-1]-m.vertices[line.front()-1]);
+            for(size_t k=1;k<line.size()&&!bent;++k)
+                if(dot(norm(m.vertices[line[k]-1]-m.vertices[line[k-1]-1]),d)<0.9999) bent=true;
+            if(bent) break;
+        }
+        if(!bent) return false;
+    }
+    // The line holding the lowest vertex number: the first profile vertex of the
+    // spline, and the line used in the artist's reference unwrap.
+    size_t best=0; int bestId=std::numeric_limits<int>::max();
+    for(size_t k=0;k<N;++k)
+        for(int v:strands[k]) if(v<bestId){ bestId=v; best=k; }
+    for(size_t k=1;k<strands[best].size();++k)
+        trial.insert(EdgeKey(strands[best][k-1],strands[best][k]));
+
+    // A spline may be built without caps; an open end contributes no chart.
+    size_t expected=1;
+    for(const auto&loop:loops){
+        auto it=t.edges.find(EdgeKey(loop[0],loop[1]));
+        if(it!=t.edges.end()&&!it->second.openBoundary) ++expected;
     }
 
-    // Three charts - wall and two caps - each a disk, or this is not the shape
+    // The wall and each cap must be a disk, or this is not the shape
     // the signature claimed and the component goes to the next planner.
     const auto regions=faceRegionsAfterCuts(m,t,cf,trial);
-    if(regions.size()!=3) return false;
+    if(regions.size()!=expected) return false;
     for(const auto&reg:regions){
         long long chi=0; int lo=0;
         regionCutTopology(m,t,reg,trial,chi,lo);
@@ -2026,7 +2047,7 @@ static bool trySweptTubeCaps(const ObjMesh&m,const MeshTopo&t,
     }
     cuts.swap(trial);
     diag("swept-tube: 2 cap rims of "+std::to_string(loops[0].size())+
-         " + 1 longitudinal run, 3 charts");
+         " + 1 straight edge line");
     return true;
 }
 
@@ -2053,13 +2074,16 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     // genuinely round, co-axial, well-separated stations. The old gate (sharpFrac>0.10)
     // rejected ordinary cylinders, whose cap creases are a small share of total edge
     // length, and pushed them into the patch-net path which under-cut them.
+    // Before the axial planner: a spline with one corner still offers it two round
+    // stations, and it then cuts the wall as if the tube were straight.
+    if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured,true))) path="swept-tube";
     if(!matched && (matched=tryAxialStandardAssist(m,t,comp,p,structured))) path="axial";
     if(!matched && genusOne && (matched=tryTorusIdealAssist(m,t,comp,structured))) path="torus";
     if(!matched && (matched=trySmoothOpenRotationalAssist(m,t,comp,p,structured))) path="smooth-open-rotational";
     // Hard-surface recognition precedes the generic smooth genus-0 meridian so rounded
     // boxes are not mistaken for spheres merely because they have no sharp creases.
     if(!matched && (matched=tryHardSurfaceIdealNet(m,t,comp,p,structured))) path="hard-surface-net";
-    if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured))) path="swept-tube";
+    if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured,false))) path="swept-tube";
     if(!matched && (matched=trySphereMeridian(m,t,comp,structured))) path="sphere-meridian";
     diag("component faces="+std::to_string(comp.size())+
          " sharpFrac="+std::to_string(sharpFrac)+
@@ -2070,7 +2094,8 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     std::unordered_set<int> cf(comp.begin(),comp.end());
     if(matched){
         if(RUV_DISK_REPAIR_ALL) enforceDiskRegions(m,t,cf,structured);
-        if(path!="rounded-box-region-net"){
+        // Relief slits would add branches to a swept tube's single seam line.
+        if(path!="rounded-box-region-net" && path!="swept-tube"){
             relieveInteriorCurvature(m,t,cf,structured);
             relieveClosedBags(m,t,cf,structured);
         }

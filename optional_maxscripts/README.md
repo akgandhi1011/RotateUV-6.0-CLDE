@@ -10,7 +10,7 @@ stopped being obvious which script was the live one. The version lives inside
 the file and in git history; the filename stays put so that "run Unfold_UV.ms"
 is true forever and the update procedure below never changes.
 
-Current contents: Unfold UV V5.8.1 integrated with native AutoSeam V4.0.4.4.
+Current contents: Unfold UV V5.8.1 integrated with native AutoSeam V4.0.4.5.
 
 ## Install
 
