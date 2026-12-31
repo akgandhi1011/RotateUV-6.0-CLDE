@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-#define RUV_AUTOSEAM_VERSION "4.0.4.8-optionA-rc1"
+#define RUV_AUTOSEAM_VERSION "4.0.4.12-optionA-rc1"
 // Build switch: repair every path, or only the unrecognized fallback.
 #ifndef RUV_DISK_REPAIR_ALL
 #define RUV_DISK_REPAIR_ALL 1
@@ -2153,14 +2153,486 @@ static double layoutOverlap(const std::array<double,6>&A,const std::array<double
     return std::abs(area);
 }
 
+// A wall with a lid: key caps, covers, D-shaped or partly rounded posts, straight
+// or tapered. The lid comes off round its rim, small grooves in it stay on it, and
+// the wall opens with one line down its hardest corner. One or two lids.
+static bool tryLiddedWall(const ObjMesh&m,const MeshTopo&t,
+                          const std::vector<int>&comp,std::set<EdgeKey>&cuts,bool shallowOnly)
+{
+    if(comp.size()<12) return false;
+    const std::unordered_set<int> cf(comp.begin(),comp.end());
+    std::set<int> verts; std::vector<EdgeKey> edges; std::set<EdgeKey> openEdges;
+    for(int f:comp) for(int k=0;k<3;++k) verts.insert(m.faces[f].c[k].v);
+    for(const auto&kv:t.edges){const auto&e=kv.second; if(e.faces.empty()||!cf.count(e.faces[0])) continue;
+        if(e.faces.size()>2) return false;
+        edges.push_back(e.key); if(e.faces.size()==1) openEdges.insert(e.key);}
+    const auto openLoops=edgeConnectedComponents(openEdges);
+    if(openLoops.size()>1||(openLoops.size()==1&&!looksLikeClosedLoop(openLoops[0]))) return false;
+    if((long long)verts.size()-(long long)edges.size()+(long long)comp.size()!=(openLoops.empty()?2:1)) return false;
+
+    // Which way does the wall run? Across the open end, or across a large flat face.
+    std::vector<Vec3> axes;
+    if(!openLoops.empty()){
+        const Vec3 o=m.vertices[openLoops[0].begin()->a-1]; Vec3 n{};
+        for(int f:comp) for(int k=0;k<3;++k){const int a=m.faces[f].c[k].v,b=m.faces[f].c[(k+1)%3].v;
+            if(openEdges.count(EdgeKey(a,b))) n=n+cross(m.vertices[a-1]-o,m.vertices[b-1]-o);}
+        if(len2(n)<=0.0) return false;
+        axes.push_back(norm(n));
+    }else{
+        std::vector<std::pair<double,Vec3>> flat;
+        for(int f:comp){bool found=false;
+            for(auto&q:flat) if(dot(q.second,t.faceNormal[f])>0.9998){q.first+=t.faceArea[f];found=true;break;}
+            if(!found) flat.push_back({t.faceArea[f],t.faceNormal[f]});
+            if(flat.size()>400) return false;}
+        std::stable_sort(flat.begin(),flat.end(),[](const std::pair<double,Vec3>&a,const std::pair<double,Vec3>&b){return a.first>b.first*(1.0+1e-6);});
+        for(size_t k=0;k<flat.size()&&k<6;++k) axes.push_back(flat[k].second);
+    }
+
+    for(const Vec3&axis:axes){
+        std::unordered_map<int,char> isWall; for(int f:comp) isWall[f]=std::abs(dot(t.faceNormal[f],axis))<0.5;
+        // The wall is the largest upright region; upright bits elsewhere are details of a lid.
+        std::unordered_map<int,int> region; std::vector<double> area;
+        auto flood=[&](int s,int id){std::vector<int> q{s};region[s]=id;double A=0.0;
+            for(size_t k=0;k<q.size();++k){A+=t.faceArea[q[k]];
+                for(int c=0;c<3;++c){const auto&e=t.edges.at(EdgeKey(m.faces[q[k]].c[c].v,m.faces[q[k]].c[(c+1)%3].v));
+                    for(int o:e.faces) if(!region.count(o)&&isWall[o]==isWall[s]){region[o]=id;q.push_back(o);}}}
+            return A;};
+        int wall=-1;
+        for(int f:comp) if(isWall[f]&&!region.count(f)){const int id=(int)area.size();area.push_back(flood(f,id));if(wall<0||area[id]>area[wall]*(1.0+1e-6))wall=id;}
+        if(wall<0) continue;
+        for(int f:comp) isWall[f]=isWall[f]&&region[f]==wall;
+        region.clear(); std::vector<double> lidArea,lidFlat,lidSide; bool ok=true;
+        for(int f:comp) if(!isWall[f]&&!region.count(f)){const int id=(int)lidArea.size();lidArea.push_back(flood(f,id));lidFlat.push_back(0.0);lidSide.push_back(0.0);}
+        if(lidArea.size()!=(openLoops.empty()?2u:1u)) continue;
+        for(int f:comp) if(!isWall[f]){const double c=dot(t.faceNormal[f],axis);const int id=region[f];
+            if(std::abs(c)>=0.9) lidFlat[id]+=t.faceArea[f];
+            lidSide[id]+=c*t.faceArea[f];}
+        for(size_t k=0;k<lidArea.size();++k) if(lidFlat[k]<0.6*lidArea[k]||std::abs(lidSide[k])<0.65*lidArea[k]) ok=false;
+        if(ok&&lidArea.size()==2&&lidSide[0]*lidSide[1]>=0) ok=false;
+        // Only hair-thin grooves may stay on a lid: up to 8 percent of its width
+        // deep. Anything deeper is a pocket or a block for another planner.
+        double lids=0.0,rough=0.0,rim=0.0,edge=0.0;
+        auto upright=[&](int f){return !isWall[f]&&std::abs(dot(t.faceNormal[f],axis))<0.5;};
+        for(int f:comp) if(!isWall[f]){lids+=t.faceArea[f];
+            for(int c=0;c<3;++c){
+                const auto&e=t.edges.at(EdgeKey(m.faces[f].c[c].v,m.faces[f].c[(c+1)%3].v));
+                if(e.faces.size()==2&&isWall[e.faces[0]]!=isWall[e.faces[1]]) rim+=e.length;
+                if(upright(f)&&e.faces.size()==2&&!upright(e.faces[0]==f?e.faces[1]:e.faces[0])) edge+=e.length;}
+            if(upright(f)) rough+=t.faceArea[f];}
+        // A groove's side is a strip: its depth is its area over half its outline.
+        const double deep=edge>0.0?2.0*rough/edge:0.0;
+        if(shallowOnly&&rough<=0.0) ok=false;
+        // On a long narrow lid the unwrap folds over at an attached groove, so
+        // only a compact lid keeps it (a circle is 1, a 1:4 rectangle 2).
+        const double slender=rim*rim/(4.0*3.14159265358979323846*std::max(1e-30,lids*(double)lidArea.size()));
+        if(rough>0.0&&slender>2.5) ok=false;
+        if(rough>0.1*lids||deep>0.08*2.0*lids/std::max(1e-30,rim)) ok=false;
+        if(!ok) continue;
+
+        // Rims, and whether the wall is partly rounded (a plain box is not for us).
+        std::set<EdgeKey> rims; std::set<int> top,bottom; std::map<int,std::vector<EdgeKey>> up; int gentle=0;
+        for(const auto&k:edges){const auto&e=t.edges.at(k);
+            const bool a=isWall[e.faces[0]],b=e.faces.size()==2&&isWall[e.faces[1]];
+            if(e.faces.size()==2&&a!=b){rims.insert(k);auto&side=(!openLoops.empty()||lidSide[region[a?e.faces[1]:e.faces[0]]]>0)?top:bottom;side.insert(k.a);side.insert(k.b);}
+            else if(e.faces.size()==1){ if(!a){ok=false;break;} bottom.insert(k.a);bottom.insert(k.b);}
+            else if(a&&!e.triangulationDiagonal){up[k.a].push_back(k);up[k.b].push_back(k);
+                const Vec3 d=m.vertices[k.a-1]-m.vertices[k.b-1];
+                if(std::abs(dot(d,axis))>0.7*len(d)&&e.dihedralDeg>4.0&&e.dihedralDeg<50.0) ++gentle;}
+        }
+        const auto loops=edgeConnectedComponents(rims);
+        if(!ok||gentle<2||loops.size()!=lidArea.size()) continue;
+        for(const auto&l:loops) if(!looksLikeClosedLoop(l)) ok=false;
+        for(int v:top) if(bottom.count(v)) ok=false;
+        if(!ok) continue;
+
+        // One line down the wall: the one whose least sharp edge is sharpest.
+        double centre=0.0; for(int v:top) centre+=dot(m.vertices[v-1],axis)/(double)top.size();
+        double low=0.0; for(int v:bottom) low+=dot(m.vertices[v-1],axis)/(double)bottom.size();
+        const Vec3 down=low<centre?axis*-1.0:axis;
+        std::vector<EdgeKey> line; double sharp=-1.0;
+        for(int s:top){
+            std::vector<EdgeKey> path; double least=180.0; int v=s; std::set<int> seen{s};
+            while(!bottom.count(v)){
+                const EdgeKey*pick=nullptr; double fit=0.5;
+                for(const auto&e:up[v]){const int o=e.a==v?e.b:e.a; if(seen.count(o)||top.count(o)) continue;
+                    const Vec3 d=m.vertices[o-1]-m.vertices[v-1]; const double c=dot(d,down)/std::max(1e-30,len(d));
+                    if(c>fit+1e-6){fit=c;pick=&e;}}
+                if(!pick) break;
+                path.push_back(*pick); least=std::min(least,t.edges.at(*pick).dihedralDeg); v=pick->a==v?pick->b:pick->a; seen.insert(v);
+            }
+            if(bottom.count(v)&&!path.empty()&&least>sharp+0.5){sharp=least;line=path;}
+        }
+        if(line.empty()) continue;
+        cuts=rims; cuts.insert(line.begin(),line.end());
+        for(const auto&e:cuts) if(t.edges.at(e).triangulationDiagonal){ok=false;break;}
+        if(!ok){cuts.clear();continue;}
+        diag("lidded-wall: "+std::to_string(loops.size())+" lid(s), line along a "+std::to_string((int)(sharp+0.5))+" degree corner");
+        return true;
+    }
+    return false;
+}
+
+// Panels with thin raised ribs, trims or grooves, which may run on over the corners.
+// Each side is one piece and keeps its part of the ribs; seams follow the corners.
+static bool tryRibbedPanels(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&comp,std::set<EdgeKey>&cuts,bool wholeOnly)
+{
+    if(comp.size()<16||comp.size()>50000) return false;
+    auto makeSets=[](int n){std::vector<int>p(n);for(int i=0;i<n;++i)p[i]=i;return p;};
+    auto find=[](std::vector<int>&p,int x){while(p[x]!=x){p[x]=p[p[x]];x=p[x];}return x;};
+    // Work on the source polygons: a rib's side can be coplanar all round a corner.
+    std::unordered_map<int,int> at; const int nf=(int)comp.size(); for(int i=0;i<nf;++i) at[comp[i]]=i;
+    struct Link{int a,b;EdgeKey e;double length,deg;};
+    std::vector<Link> links; auto ps=makeSets(nf); Vec3 lo=m.vertices[m.faces[comp[0]].c[0].v-1],hi=lo; double total=0.0;
+    for(int f:comp){total+=t.faceArea[f];for(int k=0;k<3;++k){const Vec3&q=m.vertices[m.faces[f].c[k].v-1];
+        lo.x=std::min(lo.x,q.x);lo.y=std::min(lo.y,q.y);lo.z=std::min(lo.z,q.z);hi.x=std::max(hi.x,q.x);hi.y=std::max(hi.y,q.y);hi.z=std::max(hi.z,q.z);}}
+    std::vector<EdgeKey> open;
+    for(const auto&kv:t.edges){const auto&e=kv.second; if(e.faces.empty()||!at.count(e.faces[0])) continue;
+        if(e.faces.size()>2) return false;
+        if(e.faces.size()==1){open.push_back(e.key);continue;}
+        const int a=at[e.faces[0]],b=at[e.faces[1]];
+        if(e.triangulationDiagonal) ps[find(ps,a)]=find(ps,b); else links.push_back({a,b,e.key,e.length,e.dihedralDeg});}
+    std::map<int,int> id; std::vector<int> poly(nf); for(int i=0;i<nf;++i){const int g=find(ps,i);if(!id.count(g)){const int k=(int)id.size();id[g]=k;}poly[i]=id[g];}
+    const int np=(int)id.size(); std::vector<double> area(np,0.0),rim(np,0.0),longest(np,0.0); std::vector<Vec3> normal(np);
+    for(int i=0;i<nf;++i){area[poly[i]]+=t.faceArea[comp[i]];normal[poly[i]]=normal[poly[i]]+t.faceNormal[comp[i]]*t.faceArea[comp[i]];}
+    auto side=[&](int q,double l){rim[q]+=l;longest[q]=std::max(longest[q],l);};
+    for(auto&l:links){l.a=poly[l.a];l.b=poly[l.b];if(l.a==l.b) continue;side(l.a,l.length);side(l.b,l.length);}
+    for(const auto&e:open){const auto&i=t.edges.at(e);side(poly[at[i.faces[0]]],i.length);}
+    const double size=len(hi-lo); std::vector<char> thin(np,0); double thinArea=0.0; int ribs=0;
+    // Thin is judged on the whole flat patch, so that triangles and support loops
+    // count as part of the face they lie in.
+    auto fp=makeSets(np); for(const auto&l:links) if(l.a!=l.b&&l.deg<1.0) fp[find(fp,l.a)]=find(fp,l.b);
+    std::vector<double> patchArea(np,0.0),patchRim(np,0.0);
+    for(int q=0;q<np;++q){patchArea[find(fp,q)]+=area[q];patchRim[find(fp,q)]+=rim[q];}
+    for(const auto&l:links) if(l.a!=l.b&&find(fp,l.a)==find(fp,l.b)) patchRim[find(fp,l.a)]-=2.0*l.length;
+    for(int q=0;q<np;++q){const int g=find(fp,q);if(2.0*patchArea[g]<0.015*size*std::max(1e-30,patchRim[g])) thin[q]=1;}
+    // A rib meets something at a hard edge along its length; a facet of a fillet
+    // only bends gently, and is part of its side.
+    std::vector<char> stepped(np,0);
+    for(const auto&l:links) if(l.a!=l.b&&l.deg>=50.0){
+        if(l.length>=0.5*longest[l.a]) stepped[l.a]=1;
+        if(l.length>=0.5*longest[l.b]) stepped[l.b]=1;}
+    for(int q=0;q<np;++q){if(!stepped[q]&&longest[q]>=0.02*size) thin[q]=0; if(thin[q]) thinArea+=area[q];}
+    if(thinArea<=0.0||thinArea>0.25*total) return false;
+
+    // Sides: proper faces joined by gentle folds.
+    auto sp=makeSets(np);
+    for(const auto&l:links) if(l.a!=l.b&&!thin[l.a]&&!thin[l.b]&&l.deg<50.0) sp[find(sp,l.a)]=find(sp,l.b);
+    std::vector<int> label(np,-1); std::map<int,Vec3> facing;
+    for(int q=0;q<np;++q) if(!thin[q]){label[q]=find(sp,q);facing[label[q]]=facing[label[q]]+normal[q];}
+    // Ribs join the side they lie along, over their long edges, and hold the parts
+    // of that side together. One between two sides facing different ways is a
+    // bevel, and this is not our kind of model.
+    auto along=[&](const Link&l){return l.a!=l.b&&l.length>=0.03*size&&(!thin[l.a]||l.length>=0.5*longest[l.a])&&(!thin[l.b]||l.length>=0.5*longest[l.b]);};
+    for(bool more=true;more;){more=false;
+        for(const auto&l:links) if(along(l)&&(label[l.a]<0)!=(label[l.b]<0)){
+            int&u=label[l.a]<0?label[l.a]:label[l.b]; u=std::max(label[l.a],label[l.b]); ++ribs; more=true;}}
+    if(ribs==0) return false;
+    int spans=0; std::map<int,int> joined; for(const auto&f:facing) joined[f.first]=f.first;
+    auto root=[&](int x){while(joined[x]!=x)x=joined[x];return x;};
+    for(const auto&l:links) if((thin[l.a]||thin[l.b])&&along(l)&&label[l.a]>=0&&label[l.b]>=0){
+        const int a=root(label[l.a]),b=root(label[l.b]);
+        if(a==b) continue;
+        if(dot(norm(facing[a]),norm(facing[b]))<0.8) return false;
+        joined[std::max(a,b)]=std::min(a,b);
+        ++spans;
+    }
+    if(spans==0) return false;                                         // no rib runs across a side
+    std::map<int,Vec3> whole; for(const auto&f:facing) whole[root(f.first)]=whole[root(f.first)]+f.second;
+    facing=whole;
+    for(int q=0;q<np;++q) if(label[q]>=0) label[q]=root(label[q]);
+    // Where ribs cross, the small middle faces follow their flat neighbours.
+    for(bool more=true;more;){more=false;
+        std::vector<int> want(np,-1);
+        for(const auto&l:links) if(l.a!=l.b&&l.deg<50.0&&(label[l.a]<0)!=(label[l.b]<0)){
+            const int u=label[l.a]<0?l.a:l.b,v=label[l.a]<0?label[l.b]:label[l.a];
+            want[u]=want[u]==-1||want[u]==v?v:-2;}
+        for(int q=0;q<np;++q) if(want[q]>=0){label[q]=want[q];more=true;}
+        // A corner square between two sides goes with either; it is not a loose bit.
+        if(!more) for(const auto&l:links) if(l.a!=l.b&&l.deg<1.0&&(label[l.a]<0)!=(label[l.b]<0)){
+            (label[l.a]<0?label[l.a]:label[l.b])=std::max(label[l.a],label[l.b]);more=true;break;}}
+    for(int q=0;q<np;++q) if(label[q]<0){if(wholeOnly) return false; label[q]=np+q;}   // end caps of ribs
+    if(facing.size()<2||facing.size()>200) return false;
+    std::set<int> ribbed; for(int q=0;q<np;++q) if(thin[q]&&facing.count(label[q])) ribbed.insert(label[q]);
+    if(2*ribbed.size()<facing.size()) return false;                    // ribs are not what this model is about
+    for(int q=0;q<np;++q) if(!thin[q]&&dot(normal[q],norm(facing[label[q]]))<0.6*len(normal[q])) return false;
+
+    std::set<EdgeKey> result;
+    for(const auto&l:links) if(l.a!=l.b&&label[l.a]!=label[l.b]) result.insert(l.e);
+    if(result.empty()) return false;
+    diag("ribbed-panels: "+std::to_string(facing.size())+" side(s), "+std::to_string(ribs)+" rib face(s)");
+    cuts=std::move(result);
+    return true;
+}
+
+// Six real flat sides, in three facing pairs, making up most of the surface: a box,
+// whatever has been done to its edges.
+static bool looksLikeBox(const MeshTopo&t,const std::vector<int>&comp)
+{
+    std::vector<std::pair<Vec3,double>> flat; double total=0.0;
+    for(int f:comp){total+=t.faceArea[f];bool found=false;
+        for(auto&q:flat) if(dot(q.first,t.faceNormal[f])>0.9998){q.second+=t.faceArea[f];found=true;break;}
+        if(!found) flat.push_back({t.faceNormal[f],t.faceArea[f]});
+        if(flat.size()>4000) return false;}
+    std::vector<std::pair<Vec3,double>> big;
+    for(const auto&q:flat) if(q.second>=0.03*total) big.push_back(q);
+    std::stable_sort(big.begin(),big.end(),[](const std::pair<Vec3,double>&a,const std::pair<Vec3,double>&b){return a.second>b.second*(1.0+1e-6);});
+    std::vector<Vec3> axes; double covered=0.0,least=1e300,extra=0.0; std::vector<char> side(big.size(),0);
+    for(size_t i=0;i<big.size();++i){
+        const auto&q=big[i]; bool fresh=true; for(const auto&a:axes) if(std::abs(dot(a,q.first))>0.2) fresh=false;
+        if(!fresh) continue;
+        int facing=-1; double best=-0.94;                              // up to 20 degrees of taper
+        for(size_t k=0;k<big.size();++k) if(dot(big[k].first,q.first)<best-1e-9){best=dot(big[k].first,q.first);facing=(int)k;}
+        if(facing>=0){axes.push_back(q.first);covered+=q.second+big[facing].second;side[i]=side[facing]=1;}
+    }
+    if(axes.size()!=3||covered<0.5*total) return false;
+    // A many-sided round body has further sides just as large; a chamfer is smaller.
+    for(size_t k=0;k<big.size();++k){if(side[k]) least=std::min(least,big[k].second); else extra=std::max(extra,big[k].second);}
+    return extra<0.6*least;
+}
+
+// Thin plates of any outline, closed or with some edge walls missing. The two faces
+// stay joined through the longest edge wall, like a butterfly, and the other edge
+// walls unroll as one strip. A very short strip stays on the end of that wall.
+static bool tryThinPlate(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&comp,
+                         const Profile&p,std::set<EdgeKey>&cuts)
+{
+    if(comp.size()<6) return false;
+    const std::unordered_set<int> cf(comp.begin(),comp.end());
+    Profile strict=p; strict.planarAngle=1.0;
+    const auto patches=planarPatches(m,t,cf,strict); const int np=(int)patches.size();
+    if(np<3||np>1000) return false;
+    std::unordered_map<int,int> of; std::vector<double> area(np,0.0); std::vector<Vec3> normal(np);
+    for(int q=0;q<np;++q){Vec3 n{};for(int f:patches[q]){of[f]=q;area[q]+=t.faceArea[f];n=n+t.faceNormal[f]*t.faceArea[f];}
+        if(len2(n)<=0.0) return false; normal[q]=norm(n);}
+    if((int)of.size()!=(int)comp.size()) return false;
+    int A=0,B=-1; for(int q=1;q<np;++q) if(area[q]>area[A]*(1.0+1e-6)) A=q;
+    for(int q=0;q<np;++q) if(q!=A&&dot(normal[q],normal[A])<-0.9995&&(B<0||area[q]>area[B]*(1.0+1e-6))) B=q;
+    if(B<0||area[B]<0.9*area[A]) return false;
+    const Vec3 n=normal[A];
+    double top=0.0,base=0.0; int ka=0,kb=0;
+    for(int f:patches[A]) for(const auto&c:m.faces[f].c){top+=dot(m.vertices[c.v-1],n);++ka;}
+    for(int f:patches[B]) for(const auto&c:m.faces[f].c){base+=dot(m.vertices[c.v-1],n);++kb;}
+    const double thick=top/ka-base/kb;
+    if(thick<=0.0||thick>0.3*std::sqrt(area[A])) return false;
+
+    // Every other face is an edge wall reaching from one face to the other.
+    std::map<std::pair<int,int>,std::vector<EdgeKey>> between; std::map<int,std::set<int>> beside;
+    for(const auto&kv:t.edges){const auto&e=kv.second; if(e.faces.empty()||!cf.count(e.faces[0])) continue;
+        if(e.faces.size()>2) return false;
+        if(e.faces.size()<2) continue;
+        const int a=of[e.faces[0]],b=of[e.faces[1]]; if(a==b) continue;
+        between[{std::min(a,b),std::max(a,b)}].push_back(e.key);
+        if(a!=A&&a!=B&&b!=A&&b!=B){beside[a].insert(b);beside[b].insert(a);}}
+    auto shared=[&](int a,int b)->const std::vector<EdgeKey>*{const auto it=between.find({std::min(a,b),std::max(a,b)});return it==between.end()?nullptr:&it->second;};
+    if(shared(A,B)) return false;
+    std::vector<double> along(np,0.0); int spine=-1;
+    std::set<int> faceVerts; for(int f:patches[A]) for(const auto&c:m.faces[f].c) faceVerts.insert(c.v);
+    for(int q=0;q<np;++q){
+        if(q==A||q==B) continue;
+        const auto*a=shared(q,A);const auto*b=shared(q,B);
+        if(std::abs(dot(normal[q],n))>0.1||!a||!b||beside[q].size()>2) return false;
+        if(edgeConnectedComponents(std::set<EdgeKey>(a->begin(),a->end())).size()!=1||edgeConnectedComponents(std::set<EdgeKey>(b->begin(),b->end())).size()!=1) return false;
+        for(const auto&e:*a) along[q]+=t.edges.at(e).length;
+        // The spine must lie on the outside of the outline, or the faces overlap.
+        const Vec3 at=m.vertices[a->front().a-1]; bool outside=true;
+        for(int v:faceVerts) if(dot(m.vertices[v-1]-at,normal[q])>1e-3*std::sqrt(area[A])) outside=false;
+        if(outside&&(spine<0||along[q]>along[spine]*(1.0+1e-4))) spine=q;
+    }
+    if(spine<0) return false;
+    double outline=0.0; for(double x:along) outline+=x;
+    if(along[spine]<0.15*outline) return false;                         // a coin: no real side to hinge on
+    // The walls form one ring or one open run round the plate; holes are not for us.
+    std::vector<int> run{spine}; std::set<int> seen{spine};
+    for(size_t k=0;k<run.size();++k) for(int o:beside[run[k]]) if(seen.insert(o).second) run.push_back(o);
+    if((int)run.size()!=np-2) return false;
+
+    std::set<EdgeKey> result;
+    for(const auto&kv:between){const int a=kv.first.first,b=kv.first.second;
+        if((a==A||a==B||b==A||b==B)&&a!=spine&&b!=spine) result.insert(kv.second.begin(),kv.second.end());}
+    int strips=0;
+    for(int side:beside[spine]){
+        std::vector<int> rest{side}; std::set<int> got{spine,side}; double length=along[side]; bool ring=false;
+        for(size_t k=0;k<rest.size();++k) for(int o:beside[rest[k]]){
+            if(o==spine&&k>0) ring=true;
+            if(got.insert(o).second){rest.push_back(o);length+=along[o];}}
+        if(ring||length>0.25*along[spine]){const auto*e=shared(side,spine);result.insert(e->begin(),e->end());++strips;}
+    }
+    for(const auto&e:result) if(t.edges.at(e).triangulationDiagonal) return false;
+    if(result.empty()) return false;
+    diag("thin-plate: "+std::to_string(np-2)+" edge wall(s), "+std::to_string(strips)+" strip end(s) cut");
+    cuts=std::move(result);
+    return true;
+}
+
+// Turned parts (bolts, knobs, mushrooms, stepped shafts): rings of vertices round
+// one axis, joined in a chain. Every hard ring is a seam, and each section between
+// two of them is opened by one straight line. A flat or shallow end needs no line;
+// a dome gets one from its rim to the tip.
+static bool tryLathedSections(const ObjMesh&m,const MeshTopo&t,
+                              const std::vector<int>&comp,std::set<EdgeKey>&cuts)
+{
+    if(comp.size()<24) return false;
+    const double RAD=57.2957795130823208768;
+    const std::unordered_set<int> cf(comp.begin(),comp.end());
+    std::set<int> verts; std::map<int,std::set<int>> next; std::set<EdgeKey> hard;
+    for(int f:comp) for(int k=0;k<3;++k) verts.insert(m.faces[f].c[k].v);
+    for(int v:verts) for(const auto&e:t.vertexEdges[v]) next[v].insert(e.a==v?e.b:e.a);
+    for(int v:verts) for(const auto&e:t.vertexEdges[v]){const auto&i=t.edges.at(e);
+        if(i.faces.size()>2) return false;
+        if(i.faces.size()==1||i.dihedralDeg>35.0) hard.insert(e);}
+
+    // Axis: a hard or open ring gives its centre and direction.
+    Vec3 axis{},centre{}; double best=0.0;
+    for(const auto&ring:edgeConnectedComponents(hard)){
+        if(ring.size()<8||!looksLikeClosedLoop(ring)) continue;
+        std::set<int> rv; for(const auto&e:ring){rv.insert(e.a);rv.insert(e.b);}
+        Vec3 c{}; for(int v:rv) c=c+m.vertices[v-1]; c=c/(double)rv.size();
+        Vec3 n{}; double lo=1e300,hi=0.0;
+        for(const auto&e:ring){Vec3 x=cross(m.vertices[e.a-1]-c,m.vertices[e.b-1]-c); if(dot(x,n)<0) x=x*-1.0; n=n+x;}
+        if(len2(n)<=0.0) continue;
+        n=norm(n); bool flat=true;
+        for(int v:rv){const Vec3 d=m.vertices[v-1]-c; lo=std::min(lo,len(d));hi=std::max(hi,len(d)); if(std::abs(dot(d,n))>1e-3*len(d)) flat=false;}
+        if(flat&&hi-lo<=2e-3*hi&&hi>best){best=hi;axis=n;centre=c;}
+    }
+    if(best<=0.0) return false;
+
+    // Rings: neighbours at the same height and radius.
+    std::map<int,double> S,R; const double tol=2e-3*best;
+    for(int v:verts){const Vec3 d=m.vertices[v-1]-centre;S[v]=dot(d,axis);R[v]=len(d-axis*S[v]);}
+    auto level=[&](int a,int b){return std::abs(S[a]-S[b])<=tol&&std::abs(R[a]-R[b])<=tol;};
+    // The rim itself, not a diagonal across a triangulated cap.
+    std::map<int,double> step;
+    for(int v:verts) for(int o:next[v]) if(level(v,o)){const double l=len(m.vertices[v-1]-m.vertices[o-1]);if(!step.count(v)||l<step[v])step[v]=l;}
+    auto rim=[&](int a,int b){return level(a,b)&&len(m.vertices[a-1]-m.vertices[b-1])<=1.3*step[a];};
+    std::map<int,int> ringOf; std::vector<std::vector<int>> rings; std::vector<double> rs,rr;
+    for(int v:verts){
+        if(ringOf.count(v)) continue;
+        std::vector<int> q{v}; const int id=(int)rings.size(); ringOf[v]=id;
+        if(R[v]>tol) for(size_t k=0;k<q.size();++k){
+            int same=0;
+            for(int o:next[q[k]]) if(rim(q[k],o)){
+                ++same; if(!ringOf.count(o)){ringOf[o]=id;q.push_back(o);}}
+            if(same!=2) return false;                                  // not a closed ring
+        }
+        if(R[v]>tol&&q.size()<8) return false;
+        rings.push_back(q);rs.push_back(S[v]);rr.push_back(R[v]>tol?R[v]:0.0);
+    }
+    const int nr=(int)rings.size();
+    std::vector<std::set<int>> link(nr);
+    for(int v:verts) for(int o:next[v]) if(ringOf[o]!=ringOf[v]) link[ringOf[v]].insert(ringOf[o]);
+    std::vector<int> chain; int end=-1;
+    for(int k=0;k<nr;++k){if(link[k].empty()||link[k].size()>2) return false; if(link[k].size()==1&&(end<0||rs[k]<rs[end])) end=k;}
+    if(end<0||nr<3) return false;                                      // a loop: tube or torus
+    for(int k=end,from=-1;;){chain.push_back(k);int to=-1;for(int o:link[k]) if(o!=from) to=o;if(to<0)break;from=k;k=to;}
+    if((int)chain.size()!=nr) return false;
+
+    // How sharply the outline turns at each ring. A face closing the end ring is a cap.
+    auto capped=[&](int k){for(int v:rings[k]) for(const auto&e:t.vertexEdges[v]) if(rim(e.a,e.b)) return t.edges.at(e).faces.size()==2; return false;};
+    using D=std::pair<double,double>;
+    auto direction=[&](int i)->D{                                      // from ring i to i+1
+        const double x=rr[chain[i+1]]-rr[chain[i]],y=rs[chain[i+1]]-rs[chain[i]],l=std::max(1e-30,std::hypot(x,y)); return {x/l,y/l};};
+    const bool capA=rr[chain[0]]>0&&capped(chain[0]),capB=rr[chain[nr-1]]>0&&capped(chain[nr-1]);
+    std::vector<double> turn(nr,0.0);
+    for(int i=0;i<nr;++i){
+        if((i==0&&!capA)||(i==nr-1&&!capB)||rr[chain[i]]<=0) continue;
+        const D a=i?direction(i-1):D{1,0},b=i+1<nr?direction(i):D{-1,0};
+        turn[i]=std::atan2(a.first*b.second-a.second*b.first,a.first*b.first+a.second*b.second)*RAD;
+    }
+    auto gap=[&](int i){return std::hypot(rr[chain[i+1]]-rr[chain[i]],rs[chain[i+1]]-rs[chain[i]]);};
+    struct Bend{int first,last,ring;};                                 // where the outline turns hard
+    std::vector<Bend> bends;
+    for(int i=0;i<nr;++i){
+        if(std::abs(turn[i])>50.0){bends.push_back({i,i,i});continue;}
+        if(std::abs(turn[i])<4.0) continue;
+        // A chamfer or fillet: several gentle turns the same way over a short
+        // distance. It counts as one hard ring, cut on its flatter side.
+        int j=i; double sum=turn[i],length=0.0;
+        while(j+1<nr&&turn[j+1]*turn[i]>0&&std::abs(turn[j+1])>=4.0&&std::abs(turn[j+1])<=50.0&&
+              length+gap(j)<=0.35*std::max(rr[chain[i]],rr[chain[j+1]])){length+=gap(j);++j;sum+=turn[j];}
+        const bool more=j+1<nr&&turn[j+1]*turn[i]>0&&std::abs(turn[j+1])>=4.0&&std::abs(turn[j+1])<=50.0;
+        if(j>i&&!more&&std::abs(sum)>50.0&&(j+1<nr||capB)){
+            const double before=i?std::abs(direction(i-1).first):1.0,after=j+1<nr?std::abs(direction(j).first):1.0;
+            bends.push_back({i,j,before>after?i:j});
+        }
+        while(j+1<nr&&turn[j+1]*turn[i]>0&&std::abs(turn[j+1])>=4.0&&std::abs(turn[j+1])<=50.0) ++j;
+        i=j;
+    }
+    // Small ridges, lips and grooves stay on the surface beside them: only where
+    // the outline changes direction between two proper surfaces is there a seam,
+    // on the outermost of the hard rings in between.
+    double widest=0.0; for(double x:rr) widest=std::max(widest,x);
+    auto size=[&](int a,int b){double l=0.0;for(int i=a;i<b;++i)l+=gap(i);return l;};
+    std::vector<int> cutAt;
+    if(!bends.empty()){
+        const int nb=(int)bends.size(); std::vector<char> proper(nb+1,0);     // surface before bend k
+        for(int k=0;k<=nb;++k){
+            const int a=k?bends[k-1].last:0,b=k<nb?bends[k].first:nr-1; double l=size(a,b);
+            if(k==0&&capA) l+=rr[chain[0]];
+            if(k==nb&&capB) l+=rr[chain[nr-1]];
+            proper[k]=l>=0.08*widest;
+        }
+        for(int k=0;k<nb;){
+            if(!proper[k]){++k;continue;}
+            int e=k+1; while(e<=nb&&!proper[e]) ++e;
+            if(e>nb) break;                                            // only a small lip follows
+            const int a=bends[k].first,b=bends[e-1].last;
+            const D u=a?direction(a-1):D{1,0},w=b<nr-1?direction(b):D{-1,0};
+            if(e==k+1||u.first*w.first+u.second*w.second<0.643){
+                int pick=k; for(int q=k+1;q<e;++q) if(rr[chain[bends[q].ring]]>rr[chain[bends[pick].ring]]+tol) pick=q;
+                cutAt.push_back(bends[pick].ring);
+            }
+            k=e;
+        }
+    }
+    if(cutAt.empty()) return false;
+
+    // One straight line per section, all at the same angle where the mesh allows.
+    const Vec3 zero=norm(m.vertices[rings[chain[cutAt[0]]][0]-1]-centre-axis*rs[chain[cutAt[0]]]);
+    auto facing=[&](int v){return R[v]<=tol?1.0:dot(m.vertices[v-1]-centre-axis*S[v],zero)/R[v];};
+    std::set<EdgeKey> result; int lines=0; bool dome=false;
+    auto line=[&](int a,int b){
+        int v=rings[chain[a]][0]; for(int o:rings[chain[a]]) if(facing(o)>facing(v)+1e-9||(std::abs(facing(o)-facing(v))<=1e-9&&o<v)) v=o;
+        for(int i=a;i<b;++i){
+            int to=0; double fit=-2.0; const Vec3 d=m.vertices[v-1]-centre-axis*S[v];
+            for(const auto&e:t.vertexEdges[v]){const int o=e.a==v?e.b:e.a; if(ringOf[o]!=chain[i+1]) continue;
+                const double c=(R[o]<=tol||R[v]<=tol)?(R[v]<=tol?facing(o):1.0):dot(m.vertices[o-1]-centre-axis*S[o],d)/(R[o]*R[v]);
+                if(c>fit){fit=c;to=o;}}
+            if(!to||(R[v]>tol&&fit<0.995)) return false;
+            result.insert(EdgeKey(v,to));v=to;
+        }
+        ++lines; return true;
+    };
+    for(int c:cutAt) for(int v:rings[chain[c]]) for(const auto&e:t.vertexEdges[v]) if(rim(e.a,e.b)) result.insert(e);
+    int a=0;
+    for(size_t k=0;k<=cutAt.size();++k){
+        const int b=k<cutAt.size()?cutAt[k]:nr-1;
+        const bool endA=k==0,endB=k==cutAt.size();
+        const bool closedA=endA&&(capA||rr[chain[a]]<=0),closedB=endB&&(capB||rr[chain[b]]<=0);
+        if(b>a){
+            if(closedA||closedB){
+                double run=rr[chain[closedA?a:b]]; for(int i=a;i<b;++i) run+=gap(i);
+                if(rr[chain[closedA?b:a]]<0.8*run){dome=true;if(!line(a,b)) return false;}
+            }else if(!line(a,b)) return false;
+        }
+        a=b;
+    }
+    const bool open=(rr[chain[0]]>0&&!capA)||(rr[chain[nr-1]]>0&&!capB);
+    // Two flat or shallow ends and one wall is a plain cylinder or tank.
+    if(!open&&!dome&&cutAt.size()<=2&&bends.size()==cutAt.size()) return false;
+    for(const auto&e:result) if(t.edges.at(e).triangulationDiagonal) return false;
+    diag("lathed: "+std::to_string(nr)+" rings, "+std::to_string(cutAt.size())+" hard, "+std::to_string(lines)+" straight line(s)");
+    cuts=std::move(result);
+    return true;
+}
+
 static bool tryExtrudedBlocks(const ObjMesh&m,const MeshTopo&t,
                               const std::vector<int>&comp,std::set<EdgeKey>&cuts,
-                              bool cornersOnly)
+                              bool cornersOnly,bool plain=false)
 {
     constexpr double FLAT_DEG=1.0;   // below: same flat face
     constexpr double SOFT_DEG=50.0;  // below: a facet of a round wall, not a corner
     const int nf=(int)comp.size();
-    if(nf<20||nf>20000) return false;
+    if(nf<(plain?4:20)||nf>20000) return false;
     std::unordered_map<int,int> idx;
     for(int i=0;i<nf;++i) idx[comp[i]]=i;
 
@@ -2182,7 +2654,7 @@ static bool tryExtrudedBlocks(const ObjMesh&m,const MeshTopo&t,
     std::map<int,int> pid; std::vector<int> patch(nf);
     for(int i=0;i<nf;++i){const int q=find(fp,i);auto it=pid.emplace(q,(int)pid.size()).first;patch[i]=it->second;}
     const int np=(int)pid.size();
-    if(np<7||np>3000) return false;
+    if(np<(plain?4:7)||np>3000) return false;
     std::vector<std::vector<int>> pf(np); std::vector<Vec3> pn(np); std::vector<double> pa(np,0.0);
     for(int i=0;i<nf;++i){const int f=comp[i];
         pf[patch[i]].push_back(i);pn[patch[i]]=pn[patch[i]]+t.faceNormal[f]*t.faceArea[f];pa[patch[i]]+=t.faceArea[f];}
@@ -2229,7 +2701,7 @@ static bool tryExtrudedBlocks(const ObjMesh&m,const MeshTopo&t,
             if(dot(u,w)<std::cos(SOFT_DEG/57.2957795130823208768)) corners=true;
         }
     }
-    if(feet.empty()) return false;
+    if(feet.empty()!=plain) return false;
     if(cornersOnly&&!corners) return false;   // a flange or shaft: the axial planner's job
 
     // Groups of flat faces joined by gentle folds: round walls and chamfers.
@@ -2372,6 +2844,7 @@ static bool tryExtrudedBlocks(const ObjMesh&m,const MeshTopo&t,
         ++pieces;
         laid.push_back(std::move(placed));
     }
+    if(plain&&pieces>4) return false;                                  // no better than the patch net
 
     // Everything that does not lie edge to edge in the layout is a seam.
     std::set<EdgeKey> result=feet;
@@ -2505,7 +2978,10 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     std::string path="legacy-feature-aware";
     // First of all: a block on a box face is also a stack of parallel rings, which
     // others read as a tube or a shaft, and a rounded box ignores what stands on it.
-    if((matched=tryExtrudedBlocks(m,t,comp,structured,true))) path="extruded-blocks";
+    // Before even that: a lid with a hair-thin groove keeps the groove.
+    if((matched=tryLiddedWall(m,t,comp,structured,true))) path="lidded-wall";
+    if(!matched && (matched=tryRibbedPanels(m,t,comp,structured,true))) path="ribbed-panels";
+    if(!matched && (matched=tryExtrudedBlocks(m,t,comp,structured,true))) path="extruded-blocks";
     // Stage 3: only a strongly recognized six-core rounded box may take the
     // segment-independent region path; all other primitives remain on the
     // verified legacy routing.
@@ -2516,15 +2992,25 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     // genuinely round, co-axial, well-separated stations. The old gate (sharpFrac>0.10)
     // rejected ordinary cylinders, whose cap creases are a small share of total edge
     // length, and pushed them into the patch-net path which under-cut them.
+    // A thin plate, before the box rule: its narrow edges would make long thin arms.
+    if(!matched && (matched=tryThinPlate(m,t,comp,p,structured))) path="thin-plate";
+    if(!matched && (matched=tryRibbedPanels(m,t,comp,structured,false))) path="ribbed-panels";
+    // A plain box, chamfered or not, in one connected net.
+    if(!matched && looksLikeBox(t,comp) && (matched=tryExtrudedBlocks(m,t,comp,structured,false,true))) path="flat-net";
+    // Before the spline planner, which reads a stepped shaft as a bent tube.
+    if(!matched && (matched=tryLathedSections(m,t,comp,structured))) path="lathed";
     // Before the axial planner: a spline with one corner still offers it two round
     // stations, and it then cuts the wall as if the tube were straight.
     if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured,true))) path="swept-tube";
     if(!matched && (matched=tryAxialStandardAssist(m,t,comp,p,structured))) path="axial";
+    if(!matched && (matched=tryLiddedWall(m,t,comp,structured,false))) path="lidded-wall";
     if(!matched && genusOne && (matched=tryTorusIdealAssist(m,t,comp,structured))) path="torus";
     if(!matched && (matched=trySmoothOpenRotationalAssist(m,t,comp,p,structured))) path="smooth-open-rotational";
     // Hard-surface recognition precedes the generic smooth genus-0 meridian so rounded
     // boxes are not mistaken for spheres merely because they have no sharp creases.
     if(!matched && (matched=tryExtrudedBlocks(m,t,comp,structured,false))) path="extruded-blocks";
+    // Any other flat-sided body: the same layout.
+    if(!matched && (matched=tryExtrudedBlocks(m,t,comp,structured,false,true))) path="flat-net";
     if(!matched && (matched=tryHardSurfaceIdealNet(m,t,comp,p,structured))) path="hard-surface-net";
     if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured,false))) path="swept-tube";
     if(!matched && (matched=trySphereMeridian(m,t,comp,structured))) path="sphere-meridian";
@@ -2543,9 +3029,9 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     if(matched){
         dropDiagonals(structured);
         // Its pieces lie flat exactly, so holes in them are allowed.
-        if(RUV_DISK_REPAIR_ALL && path!="extruded-blocks") enforceDiskRegions(m,t,cf,structured);
+        if(RUV_DISK_REPAIR_ALL && path!="extruded-blocks" && path!="flat-net" && path!="thin-plate") enforceDiskRegions(m,t,cf,structured);
         // Relief slits would add branches to a swept tube's single seam line.
-        if(path!="rounded-box-region-net" && path!="swept-tube" && path!="extruded-blocks"){
+        if(path!="rounded-box-region-net" && path!="swept-tube" && path!="extruded-blocks" && path!="flat-net" && path!="thin-plate" && path!="lathed" && path!="lidded-wall" && path!="ribbed-panels"){
             relieveInteriorCurvature(m,t,cf,structured);
             relieveClosedBags(m,t,cf,structured);
         }

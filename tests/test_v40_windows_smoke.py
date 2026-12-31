@@ -15,7 +15,7 @@ EXPECTED_VERSION = worker_version.expected_banner()
 # chamfer_box was 7 while the fixture was an open mesh with eight corner
 # holes. Repaired, it is a rounded box with one fillet segment and gives
 # 8N + 12 = 20, the same as rounded_N1.
-EXPECTED_COUNTS = {'cube': 10, 'cylinder': 49, 'chamfer_box': 20,
+EXPECTED_COUNTS = {'cube': 7, 'cylinder': 49, 'chamfer_box': 20,
                    'annulus': 1, 'hollow_tube': 100}
 
 

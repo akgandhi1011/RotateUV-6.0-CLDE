@@ -437,3 +437,80 @@ the planner take the face's outer outline for the hole, so the front frame came
 off as its own piece. The outline is now chosen by enclosed area. The artist's
 two test models are in tests/primitives: 63 seams and 7 pieces, 255 and 8.
 No other test model changes. Unfold_UV.ms is the same as in V4.0.4.7.
+
+----------------------------------------------------------------------
+
+## V4.0.4.9 - turned parts: domed bolts, knobs, stepped shafts
+
+A domed bolt was cut by a circle through its smooth dome while its hard rings
+were left uncut. New rule for any shape made of rings round one axis: cut every
+hard ring (over 50 degrees, or a short chamfer or fillet adding up to that),
+then open each section with one straight line. A flat or shallow cap gets no
+line; a dome gets one from rim to tip. On the artist's model: the same 75 seams
+and 3 pieces. Only the angle of the line round the axis can differ.
+
+Plain cylinders and oil tanks keep the axial planner. Stepped shafts no longer
+go to the spline planner, which took them for bent tubes.
+
+Production asset: overlaps 6 to 0, no outstanding defects left; its turned part
+is now split at its steps, so 34 to 42 pieces and 661 to 794 seams.
+
+A dome opened by one line always stretches: about 1.8 to 2.6 at the tip.
+Unfold_UV.ms is unchanged since V4.0.4.7.
+
+----------------------------------------------------------------------
+
+## V4.0.4.10 - key caps and covers; small ridges stay attached
+
+Lid and wall: a straight or tapered wall with at least two gently bent upright
+edges and one or two lids. Each lid is cut round its rim and the wall opens with
+one line down its hardest corner. On the artist's key cap this gives the same 19
+seams, edge for edge.
+
+A hair-thin groove stays on its lid (up to 8 percent of the lid's width deep),
+but only on a compact lid. On a long narrow one the unwrap folds over, so there
+the groove is still cut. The key cap's groove costs local stretch (4.6 at its
+thin walls); that is the artist's choice.
+
+Turned parts: V4.0.4.9 cut every ring of every tiny ridge - 567 seams on the
+artist's ridged post. Surfaces shorter than 8 percent of the largest radius now
+stay with their neighbour, and a seam is made only where the outline changes
+direction between two proper surfaces: 105 seams and 5 pieces, the same rings as
+the artist's. Do not use V4.0.4.9.
+
+Unfold_UV.ms is unchanged since V4.0.4.7.
+
+----------------------------------------------------------------------
+
+## V4.0.4.11 - boxes as one net, thin plates as a butterfly
+
+A plain box came out as four pieces with 10 seams. It now opens as one connected
+net with 7, as in the artist's reference (which long side carries the lid may be
+the mirror image). Chamfered and gently tapered boxes follow the same rule. This
+also corrects V4.0.4.10, which cut boxes with all edges chamfered badly.
+
+A thin plate (thickness up to 0.3 of the square root of its face area) keeps its
+two faces joined through the longest edge wall; the other edge walls unroll as
+one strip, or stay attached when they are very short. On the artist's two tapered
+plates: the same 10 seams, edge for edge. Plates with holes are not covered.
+
+Other flat-sided bodies use the same net layout when it gives at most 4 pieces.
+Of 300 random extruded models, those with a fault fall from 62 to 10 and seams
+across flat faces from 54 to 0. Production asset: 42 to 43 pieces, 794 to 867
+seams, still no defects. Unfold_UV.ms is unchanged since V4.0.4.7.
+
+----------------------------------------------------------------------
+
+## V4.0.4.12 - covers and boxes with thin ribs or grooves
+
+A box with thin raised ribs running over its corners was cut along the ribs.
+Each side is now one piece that keeps its part of the ribs, and seams follow the
+corners. On the artist's ribbed cover: the same 40 seams, edge for edge. That
+includes the tiny end faces of the ribs, which stay separate as in the
+reference.
+
+The rule applies when a rib crosses a side and at least half of the sides carry
+one. A rib is a strip under about 1.5 percent of the part's size wide, with a
+hard edge along it. Such a body opens as separate sides, not as one net, because
+ribs crossing a corner cannot fold flat with it. No other test model changes.
+Unfold_UV.ms is unchanged since V4.0.4.7.

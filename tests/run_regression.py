@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 import worker_version
 
 EXPECTED_SEAMS = {
-    "cube": 10,
+    "cube": 7,
     "cylinder": 49,
     "hollow_tube": 100,
     "torus": 36,
@@ -31,13 +31,13 @@ EXPECTED_SEAMS = {
     "lathe": 104,
     "chamfer_box": 20,   # repaired fixture: 8N + 12 at N = 1
     "annulus": 1,
-    "compound_asset": 96,
+    "compound_asset": 93,
     "conical_cap": 2,
 }
 EXPECTED_CHARTS = {
-    "cube": 4, "cylinder": 3, "hollow_tube": 4,
+    "cube": 1, "cylinder": 3, "hollow_tube": 4,
     "torus": 1, "sphere": 1, "lathe": 6, "chamfer_box": 6,
-    "annulus": 1, "compound_asset": 9, "conical_cap": 1,
+    "annulus": 1, "compound_asset": 6, "conical_cap": 1,
 }
 
 

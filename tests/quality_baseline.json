@@ -1,12 +1,12 @@
 {
   "asset_production": {
     "ceiling": 4.1964,
-    "charts": 34,
+    "charts": 43,
     "family": "asset",
     "known_foldovers": 0,
-    "known_overlaps": 6,
+    "known_overlaps": 0,
     "recorded_stretch": 3.8149,
-    "seams": 661
+    "seams": 867
   },
   "perturbed_N3_a0p02_s1": {
     "ceiling": 1.5,
@@ -155,12 +155,12 @@
   },
   "prim_compound_asset": {
     "ceiling": 2.9243,
-    "charts": 9,
+    "charts": 6,
     "family": "primitive",
     "known_foldovers": 0,
     "known_overlaps": 0,
     "recorded_stretch": 2.6585,
-    "seams": 96
+    "seams": 93
   },
   "prim_conical_cap": {
     "ceiling": 1.1,
@@ -173,12 +173,12 @@
   },
   "prim_cube": {
     "ceiling": 1.1,
-    "charts": 4,
+    "charts": 1,
     "family": "primitive",
     "known_foldovers": 0,
     "known_overlaps": 0,
     "recorded_stretch": 1.0,
-    "seams": 10
+    "seams": 7
   },
   "prim_cylinder": {
     "ceiling": 1.1,
@@ -262,6 +262,24 @@
     "recorded_stretch": 1.0,
     "seams": 95
   },
+  "ref_domed_bolt": {
+    "ceiling": 2.8262,
+    "charts": 3,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 2.5693,
+    "seams": 75
+  },
+  "ref_lidded_cap": {
+    "ceiling": 5.0813,
+    "charts": 2,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 4.6194,
+    "seams": 19
+  },
   "ref_oiltank_domed": {
     "ceiling": 1.1418,
     "charts": 3,
@@ -281,6 +299,33 @@
     "min_charts": 3,
     "recorded_stretch": 1.0,
     "seams": 25
+  },
+  "ref_plain_box": {
+    "ceiling": 1.1,
+    "charts": 1,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 1.0,
+    "seams": 7
+  },
+  "ref_ribbed_cover": {
+    "ceiling": 2.668,
+    "charts": 9,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 2.4255,
+    "seams": 40
+  },
+  "ref_ridged_post": {
+    "ceiling": 2.1569,
+    "charts": 5,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 1.9608,
+    "seams": 105
   },
   "ref_spline_bend": {
     "ceiling": 2.2009,
@@ -311,6 +356,15 @@
     "min_charts": 3,
     "recorded_stretch": 2.1211,
     "seams": 27
+  },
+  "ref_thin_plates": {
+    "ceiling": 1.1,
+    "charts": 3,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 1.0,
+    "seams": 10
   },
   "rounded_N1": {
     "ceiling": 1.5,

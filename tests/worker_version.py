@@ -16,7 +16,7 @@ _SOURCE = Path(__file__).resolve().parent.parent / "src" / "autoseam_worker.cpp"
 
 
 def expected_version():
-    """The version RUV_AUTOSEAM_VERSION is set to, e.g. '4.0.4.8-optionA-rc1'."""
+    """The version RUV_AUTOSEAM_VERSION is set to, e.g. '4.0.4.12-optionA-rc1'."""
     text = _SOURCE.read_text(encoding="utf-8", errors="replace")
     m = re.search(r'#define\s+RUV_AUTOSEAM_VERSION\s+"([^"]+)"', text)
     if not m:
