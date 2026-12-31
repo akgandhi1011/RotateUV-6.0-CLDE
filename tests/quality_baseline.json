@@ -235,6 +235,24 @@
     "recorded_stretch": 1.0,
     "seams": 47
   },
+  "ref_chamfer_all_edges": {
+    "ceiling": 1.1,
+    "charts": 8,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 1.0,
+    "seams": 255
+  },
+  "ref_chamfer_one_edge": {
+    "ceiling": 1.1,
+    "charts": 7,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 1.0,
+    "seams": 63
+  },
   "ref_chamfered_blocks": {
     "ceiling": 1.1,
     "charts": 8,

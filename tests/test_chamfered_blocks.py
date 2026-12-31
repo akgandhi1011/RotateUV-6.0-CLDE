@@ -107,6 +107,11 @@ def cases():
         for name,edges in (('one',E12[:1]),('four',[(0,2),(0,3),(1,2),(1,3)]),('all',E12)):
             for n in (1,6): yield ('body %s seg%d, %d blocks'%(name,seg,n),*body_model(edges,3,seg,False,n),n+1,False)
         for n in (1,6): yield ('body rounded seg%d, %d blocks'%(seg,n),*body_model(None,3,seg,True,n),n+1,seg>1)
+    # Openings nearly as large as the face they sit in: which outline is the hole?
+    for seg in (1,3,4,6):
+        for name,edges in (('one',UP[:1]),('two',UP[:2]),('all',UP)):
+            for pocket in (False,True):
+                yield ('tight frame %s seg%d %s'%(name,seg,pocket),*model((57,47,18),edges,8,seg,False,pocket),2,False)
     r=random.Random(7)
     for k in range(60):
         size=[r.uniform(14,34),r.uniform(14,30),r.uniform(8,24)]
@@ -143,14 +148,15 @@ def main():
                     stretch,faults=unwrap(ev,folder);worst=max(worst,stretch)
                     assert not faults and stretch<1.3,'%s: stretch %.2f, %d flips or overlaps'%(what,stretch,faults)
                 count+=1
-        # The artist's model: seven blocks, one with rounded upright edges,
-        # and notched six-sided faces round it.
-        text=(HERE/'primitives'/'chamfered_blocks.obj').read_text().splitlines()
-        V=[np.array(list(map(float,l.split()[1:4]))) for l in text if l.startswith('v ')]
-        F=[[int(q.split('/')[0])-1 for q in l.split()[1:]] for l in text if l.startswith('f ')]
-        S=t.run(worker,V,F,folder);got=t.inspect(V,F,S,.05)
-        assert len(S)==95 and got==(8,0,0),'artist model: %d seams, %s'%(len(S),got)
-    print('PASS %d chamfered and rounded models + artist model, worst corner stretch %.2f'%(count,worst))
+        # The artist's models: seven blocks with some rounded edges; one pocket edge
+        # rounded in a block; all upright edges rounded.
+        for name,seams,pieces in (('chamfered_blocks',95,8),('chamfer_one_edge',63,7),('chamfer_all_edges',255,8)):
+            text=(HERE/'primitives'/(name+'.obj')).read_text().splitlines()
+            V=[np.array(list(map(float,l.split()[1:4]))) for l in text if l.startswith('v ')]
+            F=[[int(q.split('/')[0])-1 for q in l.split()[1:]] for l in text if l.startswith('f ')]
+            S=t.run(worker,V,F,folder);got=t.inspect(V,F,S,.05)
+            assert len(S)==seams and got==(pieces,0,0),'%s: %d seams, %s'%(name,len(S),got)
+    print('PASS %d chamfered and rounded models + 3 artist models, worst corner stretch %.2f'%(count,worst))
 
 
 if __name__=='__main__':

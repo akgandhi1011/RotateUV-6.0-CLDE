@@ -427,3 +427,13 @@ Known limits:
 - Radius above about a third of the block's smallest side is close to a ball and
   still goes to the old planners, with poor results.
 - A plain rounded box with no blocks is unchanged.
+
+----------------------------------------------------------------------
+
+## V4.0.4.8 - pocket with one rounded edge
+
+On a face with a pocket nearly as large as itself, rounding one pocket edge made
+the planner take the face's outer outline for the hole, so the front frame came
+off as its own piece. The outline is now chosen by enclosed area. The artist's
+two test models are in tests/primitives: 63 seams and 7 pieces, 255 and 8.
+No other test model changes. Unfold_UV.ms is the same as in V4.0.4.7.

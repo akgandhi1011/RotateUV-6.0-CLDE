@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-#define RUV_AUTOSEAM_VERSION "4.0.4.7-optionA-rc1"
+#define RUV_AUTOSEAM_VERSION "4.0.4.8-optionA-rc1"
 // Build switch: repair every path, or only the unrecognized fallback.
 #ifndef RUV_DISK_REPAIR_ALL
 #define RUV_DISK_REPAIR_ALL 1
@@ -2202,13 +2202,17 @@ static bool tryExtrudedBlocks(const ObjMesh&m,const MeshTopo&t,
     for(int q=0;q<np;++q){
         auto loops=edgeConnectedComponents(border[q]);
         if(loops.size()<2) continue;
+        // The outer one encloses the largest area. (Distance from the middle of
+        // its points is not safe: a chamfer crowds points into one corner.)
+        std::map<EdgeKey,Vec3> sweep; const Vec3 base=m.vertices[loops[0].begin()->a-1];
+        for(int i:pf[q]) for(int k=0;k<3;++k){
+            const auto&f=m.faces[comp[i]]; const int a=f.c[k].v,b=f.c[(k+1)%3].v; const EdgeKey e(a,b);
+            if(border[q].count(e)) sweep[e]=cross(m.vertices[a-1]-base,m.vertices[b-1]-base);
+        }
         size_t outer=0; double widest=-1.0;
         for(size_t k=0;k<loops.size();++k){
-            Vec3 c{};int n=0;double r=0.0;
-            for(const auto&e:loops[k]){c=c+m.vertices[e.a-1]+m.vertices[e.b-1];n+=2;}
-            c=c/(double)n;
-            for(const auto&e:loops[k]) r=std::max(r,std::max(len(m.vertices[e.a-1]-c),len(m.vertices[e.b-1]-c)));
-            if(r>widest){widest=r;outer=k;}
+            Vec3 sum{}; for(const auto&e:loops[k]) sum=sum+sweep[e];
+            if(len(sum)>widest){widest=len(sum);outer=k;}
         }
         for(size_t k=0;k<loops.size();++k){
             if(k==outer) continue;

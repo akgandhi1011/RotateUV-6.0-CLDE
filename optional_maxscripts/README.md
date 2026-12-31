@@ -10,7 +10,7 @@ stopped being obvious which script was the live one. The version lives inside
 the file and in git history; the filename stays put so that "run Unfold_UV.ms"
 is true forever and the update procedure below never changes.
 
-Current contents: Unfold UV V5.8.1 integrated with native AutoSeam V4.0.4.7.
+Current contents: Unfold UV V5.8.1 integrated with native AutoSeam V4.0.4.8.
 Updated 30 Dec 2026: faster Auto Seam (only edges near a seam are searched, and
 Create reuses the Analyse result), new tool names, name-only tooltips. The
 export now accepts gaps in Unwrap vertex numbers, as left by a chamfer. To time the original full search, type
