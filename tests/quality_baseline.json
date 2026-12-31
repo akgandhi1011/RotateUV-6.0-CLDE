@@ -1,12 +1,12 @@
 {
   "asset_production": {
     "ceiling": 4.1964,
-    "charts": 45,
+    "charts": 34,
     "family": "asset",
     "known_foldovers": 0,
     "known_overlaps": 6,
     "recorded_stretch": 3.8149,
-    "seams": 672
+    "seams": 661
   },
   "perturbed_N3_a0p02_s1": {
     "ceiling": 1.5,
@@ -234,6 +234,15 @@
     "min_charts": 6,
     "recorded_stretch": 1.0,
     "seams": 47
+  },
+  "ref_chamfered_blocks": {
+    "ceiling": 1.1,
+    "charts": 8,
+    "family": "primitive",
+    "known_foldovers": 0,
+    "known_overlaps": 0,
+    "recorded_stretch": 1.0,
+    "seams": 95
   },
   "ref_oiltank_domed": {
     "ceiling": 1.1418,

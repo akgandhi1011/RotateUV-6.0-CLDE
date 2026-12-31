@@ -571,6 +571,28 @@ def unfold_flat(pos, tris, tol=2e-3):
     return uv
 
 
+def unwrapped_true_to_size(ev, pos, tris, tol=0.002):
+    """A second, direct proof that a chart with holes lies flat without stretch:
+    unwrap it and require EVERY edge to keep its length to 0.2 percent.
+
+    Hinging adds up rounding along long parts made of sliver triangles and can
+    reject a chart whose real stretch is 1.0001. A band round a cylinder cannot
+    pass: opened as a ring, its two rims differ in length.
+    """
+    uv = ev.lscm(pos, tris)
+    if uv is None:
+        return None
+    pos, uv = np.asarray(pos, float), np.asarray(uv, float)
+    e = np.array(sorted({tuple(sorted((f[k], f[(k+1) % 3]))) for f in tris for k in range(3)}))
+    real = np.linalg.norm(pos[e[:, 0]]-pos[e[:, 1]], axis=1)
+    flat = np.linalg.norm(uv[e[:, 0]]-uv[e[:, 1]], axis=1)
+    if real.min() <= 0 or flat.sum() <= 0:
+        return None
+    uv = uv * (real.sum() / flat.sum())
+    flat = np.linalg.norm(uv[e[:, 0]]-uv[e[:, 1]], axis=1)
+    return uv if np.all(np.abs(flat-real) <= tol*real) else None
+
+
 def measure(ev, obj, seam):
     V, F = ev.read_obj(obj)
     seams = ev.read_seams(seam)
@@ -593,6 +615,8 @@ def measure(ev, obj, seam):
         total_area += area
         if not (chi == 1 and loops == 1):
             uv = unfold_flat(pos, tris)
+            if uv is None:
+                uv = unwrapped_true_to_size(ev, pos, tris)
             if uv is None:
                 nd += 1
                 nd_area += area

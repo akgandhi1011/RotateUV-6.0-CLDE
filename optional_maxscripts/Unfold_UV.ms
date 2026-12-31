@@ -3876,30 +3876,30 @@ fn RotateUV_Open =
                 try(delete m)catch()
                 return #(false, "Unwrap UVW has no geometry polygons.", nv, nf)
             )
+            local refreshHint = "The mesh was probably changed after Unwrap UVW was added. Collapse the object to Editable Poly, add Unwrap UVW again, then run Auto Seam."
             local polygonLoops = #()
             local allGood = true
             local failure = ""
             local fanTris = 0
+            local usedGeom = #{}
+            local maxGeom = 0
             for f = 1 to polyCount while allGood do
             (
                 local n = 0
                 try(n = uv.numberPointsInFace f)catch(n = 0)
-                if n < 3 then
-                (
-                    allGood = false
-                    failure = "An Unwrap geometry polygon has fewer than three corners."
-                )
-                else
+                -- Deleted polygons can stay in the list with no corners. The
+                -- triangle count below still catches anything really missing.
+                if n >= 3 do
                 (
                     local vs = #()
                     for k = 1 to n while allGood do
                     (
                         local g = 0
                         try(g = uv.getVertexGeomIndexFromFace f k)catch(g = 0)
-                        if g < 1 or g > nv then
+                        if g < 1 or g > (4 * nv + 1000) then
                         (
                             allGood = false
-                            failure = "Unwrap geometry vertex indices do not match the evaluated mesh."
+                            failure = "Unwrap gave no usable vertex for polygon " + (f as string) + ", corner " + (k as string) + " (index " + (g as string) + ", mesh has " + (nv as string) + " vertices).\n\n" + refreshHint
                         )
                         else if (findItem vs g) > 0 then
                         (
@@ -3912,6 +3912,11 @@ fn RotateUV_Open =
                     (
                         append polygonLoops vs
                         fanTris += n - 2
+                        for g in vs do
+                        (
+                            usedGeom[g] = true
+                            if g > maxGeom do maxGeom = g
+                        )
                     )
                 )
             )
@@ -3936,15 +3941,19 @@ fn RotateUV_Open =
             if fanTris != nf then
             (
                 try(delete m)catch()
-                return #(false, "Unwrap/snapshot triangle counts differ. Check modifiers above Unwrap UVW.", nv, nf)
+                return #(false, "Unwrap has " + (fanTris as string) + " triangles but the mesh has " + (nf as string) + ".\n\n" + refreshHint, nv, nf)
             )
             local snapshotEdges = #()
+            local usedMesh = #{}
             for f = 1 to nf do
             (
                 local tri = getFace m f
                 local a = tri.x as integer
                 local b = tri.y as integer
                 local c = tri.z as integer
+                usedMesh[a] = true
+                usedMesh[b] = true
+                usedMesh[c] = true
                 local abLo = if a < b then a else b
                 local abHi = if a < b then b else a
                 local bcLo = if b < c then b else c
@@ -3956,22 +3965,69 @@ fn RotateUV_Open =
                 append snapshotEdges #(caLo, caHi)
             )
             qsort snapshotEdges nativeAutoSeamComparePairs
+            -- Unwrap can keep numbers of vertices removed by a chamfer or
+            -- delete, while the snapshot closes those gaps. Use the numbers as
+            -- they are when they fit, otherwise line both lists up in order.
+            -- Either way EVERY polygon edge must exist in the evaluated mesh.
+            local geomToMesh = #()
             local badEdge = undefined
-            for vs in polygonLoops while badEdge == undefined do
+            local matched = false
+            for attempt = 1 to 2 while not matched do
             (
-                for k = 1 to vs.count while badEdge == undefined do
+                local usable = false
+                local candidate = #()
+                if attempt == 1 then
                 (
-                    local a = vs[k]
-                    local b = vs[if k == vs.count then 1 else k + 1]
-                    if not (nativeAutoSeamSortedHasPair snapshotEdges a b) do badEdge = #(a, b)
+                    if maxGeom <= nv do
+                    (
+                        usable = true
+                        for g = 1 to maxGeom do candidate[g] = g
+                    )
+                )
+                else if usedGeom.numberSet == usedMesh.numberSet then
+                (
+                    usable = true
+                    local meshList = usedMesh as array
+                    local rank = 0
+                    for g = 1 to maxGeom do
+                    (
+                        if usedGeom[g] do rank += 1
+                        candidate[g] = meshList[if rank < 1 then 1 else rank]
+                    )
+                )
+                if usable do
+                (
+                    local miss = undefined
+                    for vs in polygonLoops while miss == undefined do
+                    (
+                        for k = 1 to vs.count while miss == undefined do
+                        (
+                            local a = candidate[vs[k]]
+                            local b = candidate[vs[if k == vs.count then 1 else k + 1]]
+                            if not (nativeAutoSeamSortedHasPair snapshotEdges a b) do miss = #(vs[k], vs[if k == vs.count then 1 else k + 1])
+                        )
+                    )
+                    if miss == undefined then
+                    (
+                        matched = true
+                        geomToMesh = candidate
+                        if attempt == 2 do format "[Unfold UV AutoSeam] Unwrap vertex numbers have gaps (highest %, mesh %): lined up by order and checked.\n" maxGeom nv
+                    )
+                    else if badEdge == undefined then badEdge = miss
                 )
             )
+            if not matched and badEdge == undefined do
+            (
+                try(delete m)catch()
+                format "[Unfold UV AutoSeam] REJECTED: Unwrap uses % vertices (highest %), mesh uses % of %.\n" usedGeom.numberSet maxGeom usedMesh.numberSet nv
+                return #(false, "Unwrap uses " + (usedGeom.numberSet as string) + " vertices but the mesh has " + (usedMesh.numberSet as string) + ".\n\n" + refreshHint, nv, nf)
+            )
             snapshotEdges = #()
-            if badEdge != undefined then
+            if not matched then
             (
                 try(delete m)catch()
                 format "[Unfold UV AutoSeam] REJECTED: geometry vertex IDs differ from evaluated mesh (edge %-% missing).\n" badEdge[1] badEdge[2]
-                return #(false, "Unwrap/snapshot geometry-index mismatch (missing edge " + (badEdge[1] as string) + "-" + (badEdge[2] as string) + "). No seams generated.", nv, nf)
+                return #(false, "Unwrap/snapshot geometry-index mismatch (missing edge " + (badEdge[1] as string) + "-" + (badEdge[2] as string) + "). No seams generated.\n\n" + refreshHint, nv, nf)
             )
 
             -- Guard against badly mismatched vertex numbering: compare the
@@ -3986,18 +4042,26 @@ fn RotateUV_Open =
                 local c = getVert m (tri.z as integer)
                 snapshotArea += 0.5 * (length (cross (b-a) (c-a)))
             )
+            -- A notched polygon has fan triangles that fold back, so its area is
+            -- the length of their summed cross products, not the sum of lengths.
             local polyArea = 0.0
+            local fanArea = 0.0
             for vs in polygonLoops do
             (
-                local a = getVert m vs[1]
+                local a = getVert m geomToMesh[vs[1]]
+                local total = [0.0, 0.0, 0.0]
                 for k = 2 to (vs.count - 1) do
                 (
-                    local b = getVert m vs[k]
-                    local c = getVert m vs[k+1]
-                    polyArea += 0.5 * (length (cross (b-a) (c-a)))
+                    local b = getVert m geomToMesh[vs[k]]
+                    local c = getVert m geomToMesh[vs[k + 1]]
+                    local x = cross (b-a) (c-a)
+                    total += x
+                    fanArea += 0.5 * (length x)
                 )
+                polyArea += 0.5 * (length total)
             )
-            if (snapshotArea <= 0.0 or polyArea <= 0.0 or ((abs (snapshotArea - polyArea)) > (snapshotArea * 0.05))) then
+            local areaLimit = snapshotArea * 0.05
+            if (snapshotArea <= 0.0 or polyArea <= 0.0 or ((abs (snapshotArea - polyArea)) > areaLimit and (abs (snapshotArea - fanArea)) > areaLimit)) then
             (
                 try(delete m)catch()
                 return #(false, "Snapshot/Unwrap polygon geometry mismatch. No seams generated.", nv, nf)
@@ -4013,9 +4077,10 @@ fn RotateUV_Open =
             local writeOK = true
             try
             (
-                for i = 1 to nv do
+                -- Lines are numbered as in Unwrap, so seam IDs come back unchanged.
+                for i = 1 to maxGeom do
                 (
-                    local p = getVert m i
+                    local p = getVert m geomToMesh[i]
                     format "v % % %\n" p.x p.y p.z to:out
                 )
                 for vs in polygonLoops do

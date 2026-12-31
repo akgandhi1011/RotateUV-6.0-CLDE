@@ -394,4 +394,36 @@ The production asset improves from 59 to 6 overlaps (615 to 672 seams, still 45
 pieces). All other corpus meshes are unchanged.
 
 Not covered: a block flush with the edge of the face it sits on has no closed
-foot loop, and bevelled block corners are not flat. Both use the old planners.
+foot loop and uses the old planners. (Bevelled corners: see V4.0.4.7.)
+
+----------------------------------------------------------------------
+
+## V4.0.4.7 - chamfered and rounded blocks
+
+Blocks and pockets with one, some or all edges chamfered or rounded now open as
+one piece each, with the foot loop cut. The same holds when the main box is
+rounded. On the artist's chamfered model: 95 seams, 8 flat pieces.
+
+- A notched polygon was split as a fan, which gave back-facing triangles and
+  hid the block shape. Such polygons are now clipped ear by ear. Faces with an
+  extra point along a straight edge are accepted; they were rejected before.
+- Where three rounded edges meet, the ball corner stays whole and hangs from one
+  fillet. It cannot lie flat; worst stretch in the tests is 1.23.
+- Exit code 9: no planner can hand on a cut across the inside of a polygon any
+  more. 126 of 196 slightly warped models failed before, 0 now.
+- Unfold_UV.ms: the export accepted only gap-free Unwrap vertex numbers. It now
+  lines up numbers with gaps and still checks every polygon edge. A mesh that
+  really changed under Unwrap is refused, with the reason and what to do.
+
+quality_gate.py accepts a chart with holes on a second proof as well: unwrapped,
+every edge keeps its length to 0.2 percent. Hinging alone rejected a long thin
+chart whose real stretch is 1.00006. Bands round a cylinder or cone still fail.
+Production asset: 45 to 34 pieces, still 6 overlaps.
+
+Known limits:
+- All edges rounded with 6 or more segments: an LSCM unwrap can leave a sliver
+  of overlap at the ball corners. A stretch-minimising relax clears it. The test
+  covers up to 5 segments.
+- Radius above about a third of the block's smallest side is close to a ball and
+  still goes to the old planners, with poor results.
+- A plain rounded box with no blocks is unchanged.

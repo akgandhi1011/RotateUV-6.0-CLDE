@@ -80,8 +80,29 @@ class Mesh:
         for old, new in enumerate(order): V[new] = q@self.v[old]
         F = [[order[k] for k in f] for f in self.f]
         if seed: r.shuffle(F)
-        if triangles: F = [[f[0], f[k], f[k+1]] for f in F for k in range(1, len(f)-1)]
+        if triangles: F = [t for f in F for t in split(V, f)]
         return V, F, order
+
+
+def split(V, f):
+    """Triangles of a polygon that may be notched or have points on its sides."""
+    f = list(f); out = []
+    n = sum(np.cross(V[f[k]]-V[f[0]], V[f[k+1]]-V[f[0]]) for k in range(1, len(f)-1))
+    n = n/np.linalg.norm(n)
+    area = lambda a, b, c: np.cross(V[b]-V[a], V[c]-V[a]) @ n
+    while len(f) > 3:
+        best = None
+        for k in range(len(f)):
+            a, b, c = f[k-1], f[k], f[(k+1) % len(f)]
+            if area(a, b, c) <= 1e-9: continue
+            if any(area(a, b, q) >= 0 and area(b, c, q) >= 0 and area(c, a, q) >= 0
+                   for q in f if q not in (a, b, c)): continue
+            rest = f[:k]+f[k+1:]
+            flat = min(abs(area(rest[i-1], rest[i], rest[(i+1) % len(rest)])) for i in range(len(rest))) if len(rest) == 3 else 1
+            score = (flat > 1e-9, area(a, b, c)/max(np.sum((V[a]-V[b])**2), np.sum((V[b]-V[c])**2), np.sum((V[c]-V[a])**2)))
+            if best is None or score > best[0]: best = (score, k)
+        k = best[1]; out.append([f[k-1], f[k], f[(k+1) % len(f)]]); del f[k]
+    return out+[f]
 
 
 def run(worker, V, F, folder):
@@ -113,7 +134,7 @@ def overlap(a, b):
 
 def inspect(V, F, S, tol=1e-3):
     """Unfold every piece by hinging triangles; return (pieces, flat-face cuts, faults)."""
-    T = [[f[0], f[k], f[k+1]] for f in F for k in range(1, len(f)-1)]
+    T = [t for f in F for t in split(V, f)]
     edges = collections.defaultdict(list)
     for i, f in enumerate(T):
         for k in range(3): edges[tuple(sorted((f[k], f[(k+1) % 3])))].append(i)
