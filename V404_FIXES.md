@@ -373,3 +373,25 @@ rather than 1.80, because the lower figure was bought with side cuts.
 
 tests/test_spline_tubes.py checks exact seam edges, not chart counts.
 Triangulated spline exports are not recognised; the tool exports polygons.
+
+----------------------------------------------------------------------
+
+## V4.0.4.6 - boxes with extruded blocks, pockets and holes
+
+A box with five extruded blocks came out as 23 slivers, or as exit code 9. The
+new planner cuts round the foot of each block and the rim of each pocket or
+hole, opens each one separately, and leaves the body in one piece with holes.
+On the artist's reference it gives the same 47 seams and 6 pieces.
+
+A piece may have holes only if it unfolds flat with no stretch. Curved shapes
+keep the one-boundary rule. Seams never cross a flat face, and a face that would
+overlap in the layout starts a new piece.
+
+Exit code 9: the last-resort net could cut a triangulation diagonal. It now
+keeps each source polygon whole. 44 of 300 random models failed before, 0 now.
+
+The production asset improves from 59 to 6 overlaps (615 to 672 seams, still 45
+pieces). All other corpus meshes are unchanged.
+
+Not covered: a block flush with the edge of the face it sits on has no closed
+foot loop, and bevelled block corners are not flat. Both use the old planners.

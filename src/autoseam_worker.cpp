@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-#define RUV_AUTOSEAM_VERSION "4.0.4.5-optionA-rc1"
+#define RUV_AUTOSEAM_VERSION "4.0.4.6-optionA-rc1"
 // Build switch: repair every path, or only the unrecognized fallback.
 #ifndef RUV_DISK_REPAIR_ALL
 #define RUV_DISK_REPAIR_ALL 1
@@ -1475,11 +1475,21 @@ static void cutRegionDualSpanningTree(const ObjMesh&m,const MeshTopo&t,const std
     if(!region.empty()){
         std::queue<int> q; q.push(region[0]); seen.insert(region[0]);
         while(!q.empty()){
-            const int f=q.front(); q.pop();
-            for(const auto&pr:adj[f]) if(!seen.count(pr.first)){ seen.insert(pr.first); keep.insert(pr.second); q.push(pr.first); }
+            // Take the whole source polygon before crossing to the next one, so
+            // the tree never has to be cut along a triangulation diagonal.
+            std::vector<int> poly{q.front()}; q.pop();
+            for(size_t i=0;i<poly.size();++i)
+                for(const auto&pr:adj[poly[i]])
+                    if(t.edges.at(pr.second).triangulationDiagonal&&!seen.count(pr.first)){ seen.insert(pr.first); poly.push_back(pr.first); }
+            for(int f:poly) for(const auto&pr:adj[f]) if(!seen.count(pr.first)){
+                keep.insert(pr.second);
+                std::vector<int> next{pr.first}; seen.insert(pr.first); q.push(pr.first);
+                for(size_t i=0;i<next.size();++i) for(const auto&pd:adj[next[i]])
+                    if(t.edges.at(pd.second).triangulationDiagonal&&!seen.count(pd.first)){ seen.insert(pd.first); next.push_back(pd.first); q.push(pd.first); }
+            }
         }
     }
-    for(const auto&kv:shared) if(!keep.count(kv.first)) cuts.insert(kv.first);
+    for(const auto&kv:shared) if(!keep.count(kv.first)&&!t.edges.at(kv.first).triangulationDiagonal) cuts.insert(kv.first);
 }
 
 static void enforceDiskRegions(const ObjMesh&m,const MeshTopo&t,const std::unordered_set<int>&compFaces,
@@ -2051,6 +2061,225 @@ static bool trySweptTubeCaps(const ObjMesh&m,const MeshTopo&t,
     return true;
 }
 
+// Boxes with blocks extruded out of them, or pockets pushed into them.
+//
+// The patch-net planner joins flat faces across the foot of a block, and the
+// one-boundary rule then keeps cutting the body until no hole is left in it: a
+// box with five blocks came out as 23 slivers. An artist cuts round the foot of
+// each block, opens every block into a cross and leaves the body in one piece
+// with holes in it. A piece made only of flat faces joined in a tree lies flat
+// exactly, holes or not, so the one-boundary rule does not apply here.
+//
+// The foot of a block (or the rim of a pocket or drilled hole) is an INNER
+// boundary loop of a flat face. With no such loop this planner declines.
+// Each piece is laid out in the plane as it grows, so a face that would land on
+// another starts a new piece instead of overlapping.
+static double layoutOverlap(const std::array<double,6>&A,const std::array<double,6>&B)
+{
+    for(int k=0;k<2;++k){
+        if(std::max({A[k],A[k+2],A[k+4]})<=std::min({B[k],B[k+2],B[k+4]})) return 0.0;
+        if(std::max({B[k],B[k+2],B[k+4]})<=std::min({A[k],A[k+2],A[k+4]})) return 0.0;
+    }
+    std::vector<std::pair<double,double>> poly={{A[0],A[1]},{A[2],A[3]},{A[4],A[5]}};
+    for(int i=0;i<3&&!poly.empty();++i){                  // both are counter-clockwise
+        const double x0=B[2*i],y0=B[2*i+1],x1=B[(2*i+2)%6],y1=B[(2*i+3)%6];
+        auto side=[&](const std::pair<double,double>&q){return (x1-x0)*(q.second-y0)-(y1-y0)*(q.first-x0);};
+        std::vector<std::pair<double,double>> out;
+        for(size_t k=0;k<poly.size();++k){
+            const auto&a=poly[k];const auto&b=poly[(k+1)%poly.size()];
+            const double sa=side(a),sb=side(b);
+            if(sa>=0) out.push_back(a);
+            if((sa>0&&sb<0)||(sa<0&&sb>0)){const double u=sa/(sa-sb);
+                out.push_back({a.first+u*(b.first-a.first),a.second+u*(b.second-a.second)});}
+        }
+        poly.swap(out);
+    }
+    double area=0.0;
+    for(size_t k=0;k<poly.size();++k){const auto&a=poly[k];const auto&b=poly[(k+1)%poly.size()];
+        area+=0.5*(a.first*b.second-b.first*a.second);}
+    return std::abs(area);
+}
+
+static bool tryExtrudedBlocks(const ObjMesh&m,const MeshTopo&t,
+                              const std::vector<int>&comp,std::set<EdgeKey>&cuts,
+                              bool cornersOnly)
+{
+    constexpr double FLAT_DEG=1.0;   // below: same flat face
+    constexpr double SOFT_DEG=50.0;  // below: a facet of a round wall, not a corner
+    const int nf=(int)comp.size();
+    if(nf<20||nf>20000) return false;
+    std::unordered_map<int,int> idx;
+    for(int i=0;i<nf;++i) idx[comp[i]]=i;
+
+    struct Link{EdgeKey e;int a,b;double deg;bool diagonal;};
+    std::vector<Link> links; std::map<EdgeKey,std::vector<int>> faceOf;
+    for(int i=0;i<nf;++i) for(int k=0;k<3;++k)
+        faceOf[EdgeKey(m.faces[comp[i]].c[k].v,m.faces[comp[i]].c[(k+1)%3].v)].push_back(i);
+    for(const auto&kv:faceOf){
+        if(kv.second.size()>2) return false;
+        const auto&e=t.edges.at(kv.first);
+        links.push_back({kv.first,kv.second[0],kv.second.size()==2?kv.second[1]:-1,e.dihedralDeg,e.triangulationDiagonal});
+    }
+    auto makeSets=[](int n){std::vector<int>p(n);for(int i=0;i<n;++i)p[i]=i;return p;};
+    auto find=[](std::vector<int>&p,int x){while(p[x]!=x){p[x]=p[p[x]];x=p[x];}return x;};
+
+    // Flat faces.
+    auto fp=makeSets(nf);
+    for(const auto&l:links) if(l.b>=0&&(l.diagonal||l.deg<FLAT_DEG)) fp[find(fp,l.a)]=find(fp,l.b);
+    std::map<int,int> pid; std::vector<int> patch(nf);
+    for(int i=0;i<nf;++i){const int q=find(fp,i);auto it=pid.emplace(q,(int)pid.size()).first;patch[i]=it->second;}
+    const int np=(int)pid.size();
+    if(np<7||np>3000) return false;
+    std::vector<std::vector<int>> pf(np); std::vector<Vec3> pn(np); std::vector<double> pa(np,0.0);
+    for(int i=0;i<nf;++i){const int f=comp[i];
+        pf[patch[i]].push_back(i);pn[patch[i]]=pn[patch[i]]+t.faceNormal[f]*t.faceArea[f];pa[patch[i]]+=t.faceArea[f];}
+    for(int q=0;q<np;++q){
+        if(len2(pn[q])<1e-24) return false;
+        pn[q]=norm(pn[q]);
+        for(int i:pf[q]) if(t.faceArea[comp[i]]>1e-12&&dot(t.faceNormal[comp[i]],pn[q])<0.9990) return false;
+    }
+
+    // Feet and rims: every boundary loop of a flat face except its outer one.
+    std::vector<std::set<EdgeKey>> border(np);
+    for(const auto&l:links){
+        if(l.b<0) border[patch[l.a]].insert(l.e);
+        else if(patch[l.a]!=patch[l.b]){border[patch[l.a]].insert(l.e);border[patch[l.b]].insert(l.e);}
+    }
+    std::set<EdgeKey> feet; int loopCount=0; bool corners=false;
+    for(int q=0;q<np;++q){
+        auto loops=edgeConnectedComponents(border[q]);
+        if(loops.size()<2) continue;
+        size_t outer=0; double widest=-1.0;
+        for(size_t k=0;k<loops.size();++k){
+            Vec3 c{};int n=0;double r=0.0;
+            for(const auto&e:loops[k]){c=c+m.vertices[e.a-1]+m.vertices[e.b-1];n+=2;}
+            c=c/(double)n;
+            for(const auto&e:loops[k]) r=std::max(r,std::max(len(m.vertices[e.a-1]-c),len(m.vertices[e.b-1]-c)));
+            if(r>widest){widest=r;outer=k;}
+        }
+        for(size_t k=0;k<loops.size();++k){
+            if(k==outer) continue;
+            bool open=false; for(const auto&e:loops[k]) if(faceOf[e].size()<2) open=true;
+            if(open) continue;
+            feet.insert(loops[k].begin(),loops[k].end()); ++loopCount;
+        }
+        // Does the face carrying the block have a real corner in its outline?
+        std::map<int,std::vector<int>> ring;
+        for(const auto&e:loops[outer]){ring[e.a].push_back(e.b);ring[e.b].push_back(e.a);}
+        for(const auto&kv:ring) if(kv.second.size()==2){
+            const Vec3 c=m.vertices[kv.first-1];
+            const Vec3 u=norm(c-m.vertices[kv.second[0]-1]),w=norm(m.vertices[kv.second[1]-1]-c);
+            if(dot(u,w)<std::cos(SOFT_DEG/57.2957795130823208768)) corners=true;
+        }
+    }
+    if(feet.empty()) return false;
+    if(cornersOnly&&!corners) return false;   // a flange or shaft: the axial planner's job
+
+    // Round walls: facets joined by gentle folds. They must unroll exactly.
+    auto sp=makeSets(np); 
+    for(const auto&l:links) if(l.b>=0&&!feet.count(l.e)&&patch[l.a]!=patch[l.b]&&l.deg<SOFT_DEG) sp[find(sp,patch[l.a])]=find(sp,patch[l.b]);
+    std::vector<int> group(np),groupSize(np,0);
+    for(int q=0;q<np;++q){group[q]=find(sp,q);++groupSize[group[q]];}
+    {
+        std::map<int,double> angle; std::map<int,std::set<int>> around; std::set<int> onBorder;
+        for(int i=0;i<nf;++i){const auto&f=m.faces[comp[i]];
+            for(int k=0;k<3;++k){
+                const Vec3 u=m.vertices[f.c[(k+1)%3].v-1]-m.vertices[f.c[k].v-1],w=m.vertices[f.c[(k+2)%3].v-1]-m.vertices[f.c[k].v-1];
+                if(len(u)*len(w)>1e-18) angle[f.c[k].v]+=std::acos(clampd(dot(u,w)/(len(u)*len(w)),-1.0,1.0));
+                around[f.c[k].v].insert(group[patch[i]]);
+            }}
+        for(const auto&l:links) if(l.b<0||feet.count(l.e)){onBorder.insert(l.e.a);onBorder.insert(l.e.b);}
+        for(const auto&kv:angle) if(!onBorder.count(kv.first)&&around[kv.first].size()==1&&std::abs(2.0*3.14159265358979323846-kv.second)>0.02) return false;
+    }
+
+    // Straight runs of edge shared by two flat faces: the possible hinges.
+    std::map<std::pair<int,int>,std::set<EdgeKey>> between;
+    for(const auto&l:links) if(l.b>=0&&patch[l.a]!=patch[l.b]&&!feet.count(l.e))
+        between[{std::min(patch[l.a],patch[l.b]),std::max(patch[l.a],patch[l.b])}].insert(l.e);
+    struct Hinge{int a,b;EdgeKey e;double length;bool soft;};
+    std::vector<Hinge> hinges; std::vector<std::vector<int>> at(np);
+    for(const auto&kv:between) for(const auto&run:edgeConnectedComponents(kv.second)){
+        double total=0.0; const EdgeKey*best=nullptr; double bl=-1.0;
+        for(const auto&e:run){const double L=t.edges.at(e).length;total+=L;if(L>bl){bl=L;best=&e;}}
+        if(!best||bl<=1e-12) continue;
+        const int a=kv.first.first,b=kv.first.second;
+        const bool soft=group[a]==group[b];
+        // A round wall keeps its caps separate; one facet is no hinge for a cap.
+        if(!soft&&(groupSize[group[a]]>1||groupSize[group[b]]>1)) continue;
+        at[a].push_back((int)hinges.size());at[b].push_back((int)hinges.size());
+        hinges.push_back({a,b,*best,total,soft});
+    }
+
+    // Lay the faces out, largest first, nearest ring first, longest hinge first.
+    using P2=std::pair<double,double>;
+    std::vector<std::map<int,P2>> flat(np);
+    for(int q=0;q<np;++q){
+        const Vec3 ref=std::abs(pn[q].x)<0.8?Vec3{1,0,0}:Vec3{0,1,0};
+        const Vec3 u=norm(cross(ref,pn[q])),w=cross(pn[q],u);
+        for(int i:pf[q]) for(const auto&c:m.faces[comp[i]].c) flat[q][c.v]={dot(m.vertices[c.v-1],u),dot(m.vertices[c.v-1],w)};
+    }
+    auto triangles=[&](int q){std::vector<std::array<double,6>> out;
+        for(int i:pf[q]){const auto&f=m.faces[comp[i]];std::array<double,6> r;
+            for(int k=0;k<3;++k){const P2&c=flat[q][f.c[k].v];r[2*k]=c.first;r[2*k+1]=c.second;}
+            out.push_back(r);}
+        return out;};
+    std::vector<int> order(np),piece(np,-1); for(int q=0;q<np;++q) order[q]=q;
+    std::stable_sort(order.begin(),order.end(),[&](int a,int b){return pa[a]>pa[b]*(1.0+1e-6);});
+    int pieces=0;
+    for(int root:order){
+        if(piece[root]>=0) continue;
+        std::vector<std::array<double,6>> placed=triangles(root);
+        std::vector<int> depth(np,-1); depth[root]=0; piece[root]=pieces;
+        std::set<int> refused;
+        while(true){
+            int pick=-1,from=-1,to=-1;
+            for(int q=0;q<np;++q) if(piece[q]==pieces) for(int h:at[q]){
+                const int o=hinges[h].a==q?hinges[h].b:hinges[h].a;
+                if(piece[o]>=0||refused.count(h)) continue;
+                bool better=pick<0;
+                if(!better){
+                    if(hinges[h].soft!=hinges[pick].soft) better=hinges[h].soft;
+                    else if(depth[q]!=depth[from]) better=depth[q]<depth[from];
+                    else better=hinges[h].length>hinges[pick].length*(1.0+1e-6);
+                }
+                if(better){pick=h;from=q;to=o;}
+            }
+            if(pick<0) break;
+            const EdgeKey e=hinges[pick].e;
+            const P2 A=flat[from][e.a],B=flat[from][e.b],a=flat[to][e.a],b=flat[to][e.b];
+            const double L=(b.first-a.first)*(b.first-a.first)+(b.second-a.second)*(b.second-a.second);
+            const double cs=((b.first-a.first)*(B.first-A.first)+(b.second-a.second)*(B.second-A.second))/L;
+            const double sn=((b.first-a.first)*(B.second-A.second)-(b.second-a.second)*(B.first-A.first))/L;
+            const auto keep=flat[to];
+            for(auto&kv:flat[to]){const double x=kv.second.first-a.first,y=kv.second.second-a.second;
+                kv.second={A.first+cs*x-sn*y,A.second+sn*x+cs*y};}
+            const auto tri=triangles(to); bool clash=false;
+            for(const auto&x:tri){
+                const double ax=0.5*std::abs((x[2]-x[0])*(x[5]-x[1])-(x[4]-x[0])*(x[3]-x[1]));
+                for(const auto&y:placed) if(layoutOverlap(x,y)>1e-3*ax){clash=true;break;}
+                if(clash) break;
+            }
+            if(clash){flat[to]=keep;refused.insert(pick);continue;}
+            placed.insert(placed.end(),tri.begin(),tri.end());
+            piece[to]=pieces;depth[to]=depth[from]+1;
+        }
+        ++pieces;
+    }
+
+    // Everything that does not lie edge to edge in the layout is a seam.
+    std::set<EdgeKey> result=feet;
+    for(const auto&l:links){
+        if(l.b<0||patch[l.a]==patch[l.b]||feet.count(l.e)) continue;
+        const int a=patch[l.a],b=patch[l.b]; const double tol=1e-3*t.edges.at(l.e).length;
+        auto same=[&](int v){const P2&x=flat[a][v],&y=flat[b][v];return std::hypot(x.first-y.first,x.second-y.second)<=tol;};
+        if(piece[a]!=piece[b]||!same(l.e.a)||!same(l.e.b)) result.insert(l.e);
+    }
+    for(const auto&e:result) if(t.edges.at(e).triangulationDiagonal) return false;
+    cuts.swap(result);
+    diag("extruded-blocks: "+std::to_string(loopCount)+" foot/rim loop(s), "+std::to_string(np)+" flat faces, "+std::to_string(pieces)+" piece(s)");
+    return true;
+}
+
 static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&comp,const Profile&p){
     std::set<EdgeKey> structured;
     std::set<EdgeKey> protectedEdges;
@@ -2074,6 +2303,9 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     // genuinely round, co-axial, well-separated stations. The old gate (sharpFrac>0.10)
     // rejected ordinary cylinders, whose cap creases are a small share of total edge
     // length, and pushed them into the patch-net path which under-cut them.
+    // Before both: a block centred on a box face is also a stack of parallel rings,
+    // which those planners read as a tube or a shaft.
+    if(!matched && (matched=tryExtrudedBlocks(m,t,comp,structured,true))) path="extruded-blocks";
     // Before the axial planner: a spline with one corner still offers it two round
     // stations, and it then cuts the wall as if the tube were straight.
     if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured,true))) path="swept-tube";
@@ -2082,6 +2314,7 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     if(!matched && (matched=trySmoothOpenRotationalAssist(m,t,comp,p,structured))) path="smooth-open-rotational";
     // Hard-surface recognition precedes the generic smooth genus-0 meridian so rounded
     // boxes are not mistaken for spheres merely because they have no sharp creases.
+    if(!matched && (matched=tryExtrudedBlocks(m,t,comp,structured,false))) path="extruded-blocks";
     if(!matched && (matched=tryHardSurfaceIdealNet(m,t,comp,p,structured))) path="hard-surface-net";
     if(!matched && (matched=trySweptTubeCaps(m,t,comp,structured,false))) path="swept-tube";
     if(!matched && (matched=trySphereMeridian(m,t,comp,structured))) path="sphere-meridian";
@@ -2093,9 +2326,10 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
 
     std::unordered_set<int> cf(comp.begin(),comp.end());
     if(matched){
-        if(RUV_DISK_REPAIR_ALL) enforceDiskRegions(m,t,cf,structured);
+        // Its pieces lie flat exactly, so holes in them are allowed.
+        if(RUV_DISK_REPAIR_ALL && path!="extruded-blocks") enforceDiskRegions(m,t,cf,structured);
         // Relief slits would add branches to a swept tube's single seam line.
-        if(path!="rounded-box-region-net" && path!="swept-tube"){
+        if(path!="rounded-box-region-net" && path!="swept-tube" && path!="extruded-blocks"){
             relieveInteriorCurvature(m,t,cf,structured);
             relieveClosedBags(m,t,cf,structured);
         }

@@ -35,6 +35,7 @@
     - Status feedback and compact Help
 */
 
+global UnfoldUV_SlowSeamSearch = false
 global RotateUV_Open
 global RotateUV_SourceDir
 global RotateUV_MakeTopMost
@@ -880,73 +881,89 @@ fn RotateUV_Open =
         local seamMapGeomMatches = 0
         local seamMapExpectedTVPairs = 0
         local seamMapFoundTVPairs = 0
+        -- Fast Auto Seam: UV topology seen by the last search, so Apply can
+        -- reuse that result when nothing changed in between.
+        local seamCacheLoops = undefined
+        local seamCacheTVVerts = #{}
+        -- Edge selection that was already there when Analyse ran. It is a
+        -- leftover, not a custom seam, unless the user changes it.
+        local seamLeftoverEdges = undefined
+        -- What the user last saw selected: the previewed proposal, or every
+        -- seam after Create. Edits are measured against this.
+        local seamShownEdges = undefined
+        local seamShownLoops = undefined
+        local seamShownNode = undefined
+        local seamShownNative = #{}
+        local seamShownPending = false
+        local seamHasCustom = false
         local v58ActiveProjection = 0
 
         ----------------------------------------------------------------------
         -- UI - Vertical Micro Compact 2-Column Strip (layout only)
         ----------------------------------------------------------------------
-        groupBox grp_mode "MODE" pos:[0,0] width:115 height:52
+        groupBox grp_mode "Mode" pos:[0,0] width:115 height:52
         radioButtons rb_workMode "" labels:#("Auto", "Manual") default:1 columns:2 pos:[1,13] width:84
-        checkButton chk_capture "Capture" pos:[20,32] width:72 height:16 highlightColor:(color 55 150 70) tooltip:"Capture the current UV shell scope for repeated rotation commands."
-        button btn_help "?" pos:[92,738] width:20 height:16 tooltip:"About / Help"
+        checkButton chk_capture "Capture" pos:[20,32] width:72 height:16 highlightColor:(color 55 150 70) tooltip:"Capture"
+        button btn_help "?" pos:[92,738] width:20 height:16 tooltip:"Help"
 
-        groupBox grp_presets "ROTATE" pos:[0,52] width:115 height:104
-        button btn_m90 "-90" pos:[26,69] width:30 height:24 tooltip:"Rotate selected UV islands -90 degrees."
-        button btn_p90 "+90" pos:[60,69] width:30 height:24 tooltip:"Rotate selected UV islands +90 degrees."
-        button btn_m45 "-45" pos:[26,97] width:30 height:24 tooltip:"Rotate selected UV islands -45 degrees."
-        button btn_p45 "+45" pos:[60,97] width:30 height:24 tooltip:"Rotate selected UV islands +45 degrees."
-        button btn_customAngle "ANG" pos:[26,125] width:30 height:24 tooltip:"Apply custom rotation angle in degrees. Negative rotates in the opposite direction."
-        spinner spn_customAngle "" pos:[40,128] width:57 fieldWidth:30 range:[-360.0,360.0,15.0] type:#float scale:1.0 tooltip:"Custom angle in degrees. Enter a value, then click the gold angle icon to rotate."
+        groupBox grp_presets "Rotation" pos:[0,52] width:115 height:104
+        button btn_m90 "-90" pos:[26,69] width:30 height:24 tooltip:"Rotate -90"
+        button btn_p90 "+90" pos:[60,69] width:30 height:24 tooltip:"Rotate +90"
+        button btn_m45 "-45" pos:[26,97] width:30 height:24 tooltip:"Rotate -45"
+        button btn_p45 "+45" pos:[60,97] width:30 height:24 tooltip:"Rotate +45"
+        button btn_customAngle "ANG" pos:[26,125] width:30 height:24 tooltip:"Custom Angle"
+        spinner spn_customAngle "" pos:[40,128] width:57 fieldWidth:30 range:[-360.0,360.0,15.0] type:#float scale:1.0 tooltip:"Custom Angle"
 
-        groupBox grp_align "ALIGN" pos:[0,158] width:115 height:98
-        button btn_alignHoriz "" pos:[26,175] width:30 height:24 tooltip:"Orient Horizontal - Auto finds the most compact horizontal orientation for each target shell. Manual uses the selected reference edge."
-        button btn_alignVert "" pos:[60,175] width:30 height:24 tooltip:"Orient Vertical - Auto finds the most compact vertical orientation for each target shell. Manual uses the selected reference edge."
-        button btn_alignBottom "B" pos:[26,203] width:30 height:24 tooltip:"Bottom Align - align the bottom bounds of selected UV shells. No UV selection = all shells."
-        button btn_alignTop "T" pos:[60,203] width:30 height:24 tooltip:"Top Align - align the top bounds of selected UV shells. No UV selection = all shells."
-        button btn_alignLeft "L" pos:[26,231] width:30 height:21 tooltip:"Left Align - align the left bounds of selected UV shells. No UV selection = all shells."
-        button btn_alignRight "R" pos:[60,231] width:30 height:21 tooltip:"Right Align - align the right bounds of selected UV shells. No UV selection = all shells."
+        groupBox grp_align "Align-Orient" pos:[0,158] width:115 height:98
+        button btn_alignHoriz "" pos:[26,175] width:30 height:24 tooltip:"H-Orient"
+        button btn_alignVert "" pos:[60,175] width:30 height:24 tooltip:"V-Orient"
+        button btn_alignBottom "B" pos:[26,203] width:30 height:24 tooltip:"Bottom Align"
+        button btn_alignTop "T" pos:[60,203] width:30 height:24 tooltip:"Top Align"
+        button btn_alignLeft "L" pos:[26,231] width:30 height:21 tooltip:"Left Align"
+        button btn_alignRight "R" pos:[60,231] width:30 height:21 tooltip:"Right Align"
 
-        groupBox grp_arrange "ARRANGE" pos:[0,258] width:115 height:98
-        button btn_arrangeHoriz "" pos:[26,275] width:30 height:24 tooltip:"Horizontal Row - arrange target shells left-to-right."
-        button btn_arrangeVert "" pos:[60,275] width:30 height:24 tooltip:"Vertical Column - arrange target shells top-to-bottom."
-        button btn_compactH "" pos:[26,303] width:30 height:24 tooltip:"Compact Block H - landscape-biased compact block."
-        button btn_compactV "" pos:[60,303] width:30 height:24 tooltip:"Pack Together - native 3ds Max packing without normalization. Uses Rotate, Rescale and Space; selected shells only, or all shells when nothing is selected."
-        button btn_rescaleNow "" pos:[26,331] width:30 height:21 tooltip:"Rescale Elements now - normalize relative cluster scale for target shells."
-        button btn_pixelDensity "PX" pos:[60,331] width:30 height:21 tooltip:"Pixel Density - measure and apply texel density per selected UV shell (px/cm or px/m)."
+        groupBox grp_arrange "Arrange" pos:[0,258] width:115 height:98
+        button btn_arrangeHoriz "" pos:[26,275] width:30 height:24 tooltip:"H-Row"
+        button btn_arrangeVert "" pos:[60,275] width:30 height:24 tooltip:"V-Column"
+        button btn_compactH "" pos:[26,303] width:30 height:24 tooltip:"Compact Block-H"
+        button btn_compactV "" pos:[60,303] width:30 height:24 tooltip:"Pack Together"
+        button btn_rescaleNow "" pos:[26,331] width:30 height:21 tooltip:"Rescale"
+        button btn_pixelDensity "PX" pos:[60,331] width:30 height:21 tooltip:"Pixel Density"
 
-        groupBox grp_options "OPTIONS" pos:[0,358] width:115 height:72
-        checkbox cb_arrRotate "" pos:[10,375] width:14 height:14 checked:true tooltip:"Compact-orient each target shell before arrangement."
+        groupBox grp_options "Options" pos:[0,358] width:115 height:72
+        checkbox cb_arrRotate "" pos:[10,375] width:14 height:14 checked:true tooltip:"Rotate"
         dotNetControl lbl_optRotate "System.Windows.Forms.Label" pos:[24,373] width:31 height:15
-        checkbox cb_arrRescale "" pos:[57,375] width:14 height:14 checked:false tooltip:"Normalize relative cluster scale before arrangement. OFF preserves current texel scale."
+        checkbox cb_arrRescale "" pos:[57,375] width:14 height:14 checked:false tooltip:"Rescale"
         dotNetControl lbl_optRescale "System.Windows.Forms.Label" pos:[71,373] width:35 height:15
-        checkbox cb_fillGaps "" pos:[10,394] width:14 height:14 checked:true tooltip:"Compact Block H only: use smaller/thinner shells to fill available free spaces. Native Pack Together uses its own internal gap filling."
+        checkbox cb_fillGaps "" pos:[10,394] width:14 height:14 checked:true tooltip:"Fill Gaps"
         dotNetControl lbl_optFillGaps "System.Windows.Forms.Label" pos:[24,392] width:46 height:15
-        spinner spn_spacing "Space:" pos:[-10,411] width:94 fieldWidth:30 range:[0.0,100.0,0.01] type:#float scale:0.001 tooltip:"UV-space gap between arranged shell bounding boxes."
+        spinner spn_spacing "Space:" pos:[-10,411] width:94 fieldWidth:30 range:[0.0,100.0,0.01] type:#float scale:0.001 tooltip:"Space"
 
-        groupBox grp_unfold "SEAM / UNFOLD" pos:[0,432] width:115 height:126
-        button btn_seamAnalyze "" pos:[26,449] width:30 height:24 tooltip:"Generate Professional Auto Seam - one automatic topology-aware Minimal-Seam policy. No profile selection. Proposal only; the mesh is unchanged until Apply."
-        button btn_seamPreview "" pos:[60,449] width:30 height:24 tooltip:"Preview Native Auto Seam - selects the proposed internal seam edges on the current Max mesh. Open mesh borders are not proposed."
-        button btn_seamApply "" pos:[26,477] width:30 height:24 tooltip:"Apply Native Auto Seam - replaces the existing Peel/Pelt seam set with the analyzed proposal. Existing UV mapping is not reset."
-        button btn_unfold "" pos:[60,477] width:30 height:24 tooltip:"Unfold - uses 3ds Max Unfold3D from applied Peel/Pelt seams or existing green Map Seams."
-        button btn_optimize "" pos:[26,505] width:30 height:24 tooltip:"Optimize - gentle Unfold3D relaxation. It never creates or changes seams."
-        button btn_straightenUV "" pos:[60,505] width:30 height:24 tooltip:"Straighten UV - rectangularize selected quad-grid UV patches. Preserves patch center and 3D-proportional row/column spacing."
-        button btn_straightenShell "" pos:[26,533] width:30 height:21 tooltip:"Straighten Shell - promote selection to complete shells and rectangularize each valid quad-grid shell independently."
-        button btn_stitchTools "S" pos:[60,533] width:30 height:21 tooltip:"Open or close the native Stitch Tools panel. Select UV border edges/vertices first."
+        groupBox grp_unfold "Seam-Unfold" pos:[0,432] width:115 height:126
+        button btn_seamAnalyze "" pos:[26,449] width:30 height:24 tooltip:"Analyse Auto Seam"
+        button btn_seamPreview "" pos:[60,449] width:30 height:24 tooltip:"Preview Auto Seam"
+        button btn_seamApply "" pos:[26,477] width:30 height:24 tooltip:"Create Auto Seam"
+        button btn_unfold "" pos:[60,477] width:30 height:24 tooltip:"Unfold Seam"
+        button btn_optimize "" pos:[26,505] width:30 height:24 tooltip:"Island Relaxation"
+        button btn_straightenUV "" pos:[60,505] width:30 height:24 tooltip:"Straighten UV"
+        button btn_straightenShell "" pos:[26,533] width:30 height:21 tooltip:"Straighten Shell"
+        button btn_stitchTools "S" pos:[60,533] width:30 height:21 tooltip:"Stitch Tools"
 
 
         -- V5.8 - native Unwrap UVW projection modes (gold check-buttons).
-        groupBox grp_uvProjection "UV PROJECTION" pos:[0,560] width:115 height:79
-        checkButton btn_projPlanar "PL" pos:[26,577] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Planar Projection - native Unwrap UVW mapping gizmo. Click again to exit."
-        checkButton btn_projCylinder "CY" pos:[60,577] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Cylindrical Projection - native Unwrap UVW mapping gizmo. Click again to exit."
-        checkButton btn_projSphere "SP" pos:[26,605] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Spherical Projection - native Unwrap UVW mapping gizmo. Click again to exit."
-        checkButton btn_projBox "BX" pos:[60,605] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Box Projection - native Unwrap UVW mapping gizmo. Click again to exit."
+        groupBox grp_uvProjection "UV Projection" pos:[0,560] width:115 height:79
+        checkButton btn_projPlanar "PL" pos:[26,577] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Planar Projection"
+        checkButton btn_projCylinder "CY" pos:[60,577] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Cylindrical Projection"
+        checkButton btn_projSphere "SP" pos:[26,605] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Spherical Projection"
+        checkButton btn_projBox "BX" pos:[60,605] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Box Projection"
 
         -- V5.8 - three native UV sub-object modes and native UV Element option.
-        groupBox grp_uvSelection "SELECTION" pos:[0,641] width:115 height:79
-        checkButton btn_selVertex "V" pos:[26,658] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Native UV Vertex mode."
-        checkButton btn_selEdge "E" pos:[60,658] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Native UV Edge mode."
-        checkButton btn_selFace "F" pos:[26,686] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Native UV Face mode."
-        checkButton btn_selElement "EL" pos:[60,686] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Native UV Element option on UV Face mode."
+        groupBox grp_uvSelection "Selection" pos:[0,641] width:115 height:79
+        checkButton btn_selVertex "V" pos:[26,658] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Vertex"
+        checkButton btn_selEdge "E" pos:[60,658] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Edge"
+        checkButton btn_selFace "F" pos:[26,686] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Face"
+        checkButton btn_selElement "EL" pos:[60,686] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Element"
+        timer tmr_selectionSync "" interval:250 active:true
 
         dotNetControl lbl_status "System.Windows.Forms.Label" pos:[6,726] width:82 height:14
         dotNetControl lbl_credit "System.Windows.Forms.Label" pos:[6,740] width:82 height:13
@@ -2264,8 +2281,8 @@ fn RotateUV_Open =
                         )
                         else
                         (
-                            messageBox "Rescale Elements could not be applied. Select one object with an active Unwrap UVW modifier and try again." title:"Unfold UV"
-                            setStatus "Rescale Elements failed."
+                            messageBox "Rescale could not be applied. Select one object with an active Unwrap UVW modifier and try again." title:"Unfold UV"
+                            setStatus "Rescale failed."
                         )
                     )
                 )
@@ -2511,7 +2528,7 @@ fn RotateUV_Open =
                         try(uv.invalidateView())catch()
                         try(redrawViews())catch()
 
-                        local axisLabel = if axisMode == #horizontal then "Horizontal Row" else "Vertical Column"
+                        local axisLabel = if axisMode == #horizontal then "H-Row" else "V-Column"
                         local scopeLabel = selectionScopeLabel selectionData
                         local optionText = " | Rotate " + (if cb_arrRotate.checked then "On" else "Off") + " | Rescale " + (if cb_arrRescale.checked then "On" else "Off")
                         if cb_arrRescale.checked and not rescaleOK do optionText += "(failed)"
@@ -3014,7 +3031,7 @@ fn RotateUV_Open =
                         )
                         else
                         (
-                            local modeLabel = if orientation == #horizontal then "Compact Block H" else "Compact Block V"
+                            local modeLabel = if orientation == #horizontal then "Compact Block-H" else "Compact Block V"
                             local scopeLabel = selectionScopeLabel selectionData
                             local blockW = packData[2]
                             local blockH = packData[3]
@@ -3480,7 +3497,7 @@ fn RotateUV_Open =
                         -- MANUAL remains edge-driven: one selected reference edge per island.
                         if subMode != 2 then
                         (
-                            messageBox "Manual mode uses selected UV edges. Switch the Unwrap UV Editor to EDGE mode, select one reference edge per island, then click Horizontal or Vertical." title:"Unfold UV"
+                            messageBox "Manual mode uses selected UV edges. Switch the Unwrap UV Editor to EDGE mode, select one reference edge per island, then click H-Orient or V-Orient." title:"Unfold UV"
                             setStatus "Manual: Edge sub-object mode required."
                         )
                         else
@@ -3689,7 +3706,7 @@ fn RotateUV_Open =
                                 )
                                 result = true
                                 if optimizeOnly then
-                                    setStatus ("Optimize: " + (faceSel.numberSet as string) + " faces.")
+                                    setStatus ("Island Relaxation: " + (faceSel.numberSet as string) + " faces.")
                                 else
                                     setStatus ("Unfold: " + (faceSel.numberSet as string) + " faces from explicit seams.")
                             )
@@ -3699,7 +3716,7 @@ fn RotateUV_Open =
                                 if oldElementMode != undefined do try(uv.setTVElementMode oldElementMode)catch()
                                 if selectionData != undefined do restoreUVSelection selectionData
                                 result = false
-                                messageBox ((if optimizeOnly then "Optimize failed.
+                                messageBox ((if optimizeOnly then "Island Relaxation failed.
 
 " else "Unfold failed.
 
@@ -4020,6 +4037,21 @@ fn RotateUV_Open =
             #(true, "Native polygon input, " + polyCount as string + " faces", nv, fanTris)
         )
 
+        -- Sort pairs and drop duplicates.
+        fn nativeAutoSeamUniquePairs pairs =
+        (
+            local sorted = for p in pairs collect p
+            if sorted.count > 1 do qsort sorted nativeAutoSeamComparePairs
+            local result = #()
+            for p in sorted do
+            (
+                local n = result.count
+                if n == 0 then append result p
+                else if result[n][1] != p[1] or result[n][2] != p[2] do append result p
+            )
+            result
+        )
+
         fn nativeAutoSeamReadResult resultPath =
         (
             local inp = undefined
@@ -4059,7 +4091,7 @@ fn RotateUV_Open =
                                     local b = t[3] as integer
                                     local lo = if a < b then a else b
                                     local hi = if a < b then b else a
-                                    seamAppendUniquePair #(lo,hi) pairs
+                                    if lo > 0 do append pairs #(lo,hi)
                                 )
                             )
                         )
@@ -4067,7 +4099,7 @@ fn RotateUV_Open =
                 )
             )
             try(close inp)catch()
-            #(true, "", pairs, components, failedComponents, unmatchedTriangles)
+            #(true, "", (nativeAutoSeamUniquePairs pairs), components, failedComponents, unmatchedTriangles)
         )
 
         -- Stage 3.1: record complete correspondence, not just the number of UV edges.
@@ -4082,7 +4114,8 @@ fn RotateUV_Open =
             else (seamMapFoundTVPairs >= seamMapExpectedTVPairs)
         )
 
-        fn nativeAutoSeamMapGeomPairs geomPairs =
+        -- ORIGINAL full search, unchanged. Used when the fast search is incomplete.
+        fn nativeAutoSeamMapGeomPairsFull geomPairs =
         (
             seamSuggestedUVEdges = #{}
             seamMapGeomMatches = 0
@@ -4183,6 +4216,196 @@ fn RotateUV_Open =
             seamSuggestedUVEdges.numberSet
         )
 
+        -- FAST SEARCH ------------------------------------------------------
+        -- Flat list per polygon: corner count, then geometry and UV index of
+        -- every corner. Two equal lists mean identical UV topology.
+        fn nativeAutoSeamReadLoops =
+        (
+            local loops = #()
+            local numFaces = 0
+            try(numFaces = uv.numberPolygons())catch(numFaces = 0)
+            for f = 1 to numFaces do
+            (
+                local n = 0
+                try(n = uv.numberPointsInFace f)catch(n = 0)
+                append loops n
+                for k = 1 to n do
+                (
+                    local g = 0
+                    local tv = 0
+                    try(g = uv.getVertexGeomIndexFromFace f k)catch(g = 0)
+                    try(tv = uv.getVertexIndexFromFace f k)catch(tv = 0)
+                    append loops g
+                    append loops tv
+                )
+            )
+            loops
+        )
+
+        fn nativeAutoSeamSameLoops a b =
+        (
+            local same = (a != undefined and b != undefined)
+            if same do same = (a.count > 0 and a.count == b.count)
+            if same do for i = 1 to a.count while same do if a[i] != b[i] do same = false
+            same
+        )
+
+        -- Same answer as the full search, but only edges touching a proposed
+        -- seam are inspected instead of every edge in the UV map.
+        fn nativeAutoSeamMapGeomPairsFast geomPairs loops =
+        (
+            seamSuggestedUVEdges = #{}
+            seamMapGeomMatches = 0
+            seamMapExpectedTVPairs = 0
+            seamMapFoundTVPairs = 0
+            seamCacheTVVerts = #{}
+
+            local wanted = nativeAutoSeamUniquePairs geomPairs
+            local geomHits = #()
+            local tvHits = #()
+            local tvVerts = #{}
+            local faceBA = #{}
+            local faceIndex = 0
+            local pos = 1
+            while pos <= loops.count do
+            (
+                faceIndex += 1
+                faceBA[faceIndex] = true
+                local n = loops[pos]
+                for k = 1 to n do
+                (
+                    local k2 = if k == n then 1 else k + 1
+                    local g1 = loops[pos + 2 * k - 1]
+                    local g2 = loops[pos + 2 * k2 - 1]
+                    if g1 > 0 and g2 > 0 and g1 != g2 do
+                    (
+                        if nativeAutoSeamSortedHasPair wanted g1 g2 do
+                        (
+                            append geomHits (if g1 < g2 then #(g1,g2) else #(g2,g1))
+                            local tv1 = loops[pos + 2 * k]
+                            local tv2 = loops[pos + 2 * k2]
+                            if tv1 > 0 and tv2 > 0 and tv1 != tv2 do
+                            (
+                                append tvHits (if tv1 < tv2 then #(tv1,tv2) else #(tv2,tv1))
+                                tvVerts[tv1] = true
+                                tvVerts[tv2] = true
+                            )
+                        )
+                    )
+                )
+                pos += 1 + 2 * n
+            )
+            local tvPairs = nativeAutoSeamUniquePairs tvHits
+            seamMapGeomMatches = (nativeAutoSeamUniquePairs geomHits).count
+            seamMapExpectedTVPairs = tvPairs.count
+
+            local found = #()
+            local checkedEdges = 0
+            if tvPairs.count > 0 do
+            (
+                local nearEdges = #{}
+                try
+                (
+                    uv.setTVSubObjectMode 1
+                    uv.selectVertices tvVerts
+                    uv.vertToEdgeSelect()
+                    nearEdges = copy (uv.getSelectedEdges())
+                )
+                catch(nearEdges = #{})
+                checkedEdges = nearEdges.numberSet
+                for eid in nearEdges do
+                (
+                    local edgeVerts = #()
+                    try
+                    (
+                        -- Same per-edge sequence as the full search.
+                        uv.setTVSubObjectMode 1
+                        uv.selectVertices #{}
+                        uv.setTVSubObjectMode 2
+                        uv.selectEdges #{eid}
+                        uv.edgeToVertSelect()
+                        edgeVerts = uv.getSelectedVertices() as array
+                    )
+                    catch(edgeVerts = #())
+                    if edgeVerts.count == 2 do
+                    (
+                        if nativeAutoSeamSortedHasPair tvPairs edgeVerts[1] edgeVerts[2] do
+                        (
+                            seamSuggestedUVEdges[eid] = true
+                            append found (if edgeVerts[1] < edgeVerts[2] then #(edgeVerts[1],edgeVerts[2]) else #(edgeVerts[2],edgeVerts[1]))
+                        )
+                    )
+                )
+            )
+            seamMapFoundTVPairs = (nativeAutoSeamUniquePairs found).count
+            seamTargetFaces = faceBA
+            seamCacheTVVerts = tvVerts
+            format "[Unfold UV AutoSeam] Fast search: % edges checked, % / % UV seam edges found\n" checkedEdges seamMapFoundTVPairs seamMapExpectedTVPairs
+            seamSuggestedUVEdges.numberSet
+        )
+
+        -- One read-back check that the remembered edges are still the seams.
+        fn nativeAutoSeamCacheOK loops =
+        (
+            local ok = false
+            if seamAnalysisValid and not seamSuggestedUVEdges.isEmpty and not seamCacheTVVerts.isEmpty do
+            (
+                if nativeAutoSeamSameLoops seamCacheLoops loops do
+                (
+                    try
+                    (
+                        uv.setTVSubObjectMode 1
+                        uv.selectVertices #{}
+                        uv.setTVSubObjectMode 2
+                        uv.selectEdges seamSuggestedUVEdges
+                        uv.edgeToVertSelect()
+                        local now = copy (uv.getSelectedVertices())
+                        ok = ((now - seamCacheTVVerts).isEmpty and (seamCacheTVVerts - now).isEmpty)
+                    )
+                    catch(ok = false)
+                )
+            )
+            ok
+        )
+
+        -- Entry point for Generate and Apply. To time the original search, type
+        --     UnfoldUV_SlowSeamSearch = true
+        -- in the Listener; set it to false to return to the fast search.
+        fn nativeAutoSeamMapGeomPairs geomPairs allowReuse:false =
+        (
+            local count = 0
+            if geomPairs == undefined or geomPairs.count < 1 or ::UnfoldUV_SlowSeamSearch == true then
+            (
+                seamCacheLoops = undefined
+                count = nativeAutoSeamMapGeomPairsFull geomPairs
+            )
+            else
+            (
+                -- "with redraw off" restores redraw by itself, even on an error.
+                with redraw off
+                (
+                    local loops = nativeAutoSeamReadLoops()
+                    if allowReuse and (nativeAutoSeamCacheOK loops) then
+                    (
+                        count = seamSuggestedUVEdges.numberSet
+                        format "[Unfold UV AutoSeam] UVs unchanged since Analyse: % seam edges reused\n" count
+                    )
+                    else
+                    (
+                        seamCacheLoops = undefined
+                        try(count = nativeAutoSeamMapGeomPairsFast geomPairs loops)catch(seamMapFoundTVPairs = 0)
+                        if seamMapCoverageOK geomPairs then seamCacheLoops = loops
+                        else
+                        (
+                            format "[Unfold UV AutoSeam] Fast search incomplete: running the original full search\n"
+                            count = nativeAutoSeamMapGeomPairsFull geomPairs
+                        )
+                    )
+                )
+            )
+            count
+        )
+
         fn runNativeAutoSeam =
         (
             if isBusy then false
@@ -4215,6 +4438,9 @@ fn RotateUV_Open =
                         local outPath = tempDir + "seam_" + tag + ".seams"
                         local logPath = tempDir + "seam_" + tag + ".log"
 
+                        local t0 = timeStamp()
+                        local t1 = t0
+                        local t2 = t0
                         setStatus "AUTO SEAM: exporting temporary mesh..."
                         local exp = nativeAutoSeamExportOBJ inPath
                         if not exp[1] then
@@ -4225,9 +4451,11 @@ fn RotateUV_Open =
                         else
                         (
                             local exitCode = -1
+                            t1 = timeStamp()
                             local cmd = "\"" + worker + "\" \"" + inPath + "\" \"" + outPath + "\" > \"" + logPath + "\" 2>&1"
                             setStatus "AUTO SEAM: planning Professional Minimal Seams..."
                             try(HiddenDOSCommand cmd startpath:(getFilenamePath worker) prompt:"Unfold UV - optimizing native seams..." exitCode:&exitCode)catch(exitCode = -999)
+                            t2 = timeStamp()
 
                             if exitCode != 0 or not doesFileExist outPath then
                             (
@@ -4243,6 +4471,7 @@ fn RotateUV_Open =
                                 (
                                     seamSuggestedGeomPairs = parsed[3]
                                     local mappedCount = nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs
+                                    format "[Unfold UV AutoSeam] ANALYSE time: export % s, EXE % s, edge search % s, total % s\n" ((t1 - t0) / 1000.0) ((t2 - t1) / 1000.0) ((timeStamp() - t2) / 1000.0) ((timeStamp() - t0) / 1000.0)
                                     seamAnalysisNode = activeUnwrapNode()
                                     local nFaces = 0
                                     try(nFaces = uv.numberPolygons())catch(nFaces = 0)
@@ -4284,7 +4513,13 @@ fn RotateUV_Open =
                     )
                 )
 
-                if selectionData != undefined do restoreUVSelection selectionData
+                if selectionData != undefined do
+                (
+                    restoreUVSelection selectionData
+                    seamLeftoverEdges = copy selectionData[3]
+                    seamShownEdges = undefined
+                    seamHasCustom = false
+                )
                 isBusy = false
                 result
             )
@@ -4295,17 +4530,34 @@ fn RotateUV_Open =
             runNativeAutoSeam()
         )
 
+        fn seamSameEdges a b =
+        (
+            if a == undefined or b == undefined then false
+            else ((a - b).isEmpty and (b - a).isEmpty)
+        )
+
+        fn seamNativeSeams =
+        (
+            local result = #{}
+            try(result = copy (uv.getPeltSelectedSeams()))catch(result = #{})
+            result
+        )
+
+        fn seamRememberShown edges pending =
+        (
+            seamShownEdges = if edges == undefined then undefined else copy edges
+            seamShownLoops = nativeAutoSeamReadLoops()
+            seamShownNode = activeUnwrapNode()
+            seamShownNative = seamNativeSeams()
+            seamShownPending = pending
+        )
+
         fn seamPreview =
         (
             local node = activeUnwrapNode()
             if not seamAnalysisValid or seamAnalysisNode != node then
             (
-                setStatus "AUTO SEAM: Generate first."
-                false
-            )
-            else if seamSuggestedUVEdges.isEmpty then
-            (
-                setStatus "AUTO SEAM: no proposed edges."
+                setStatus "Run Analyse Auto Seam first."
                 false
             )
             else if not ensureUnwrapReady() then false
@@ -4314,68 +4566,169 @@ fn RotateUV_Open =
                 local ok = true
                 try
                 (
-                    uv.setTVSubObjectMode 2
-                    uv.selectEdges seamSuggestedUVEdges
-                    try(uv.setPeltAlwaysShowSeams true)catch()
+                    -- Instant when the UVs are unchanged; after Unfold the same
+                    -- seams have new UV edge numbers and are looked up again.
+                    nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs allowReuse:true
+                    ok = (seamMapCoverageOK seamSuggestedGeomPairs) and not seamSuggestedUVEdges.isEmpty
+                    if ok do
+                    (
+                        uv.setTVSubObjectMode 2
+                        uv.selectEdges seamSuggestedUVEdges
+                        seamLeftoverEdges = undefined
+                        seamHasCustom = false
+                        seamRememberShown seamSuggestedUVEdges true
+                        try(uv.setPeltAlwaysShowSeams true)catch()
+                    )
                 )
                 catch(ok = false)
-                if ok then setStatus ("Preview: " + seamSuggestedUVEdges.numberSet as string + " seam edges | native optimized proposal.")
-                else setStatus "Preview failed."
+                if ok then setStatus ("Preview: " + seamSuggestedUVEdges.numberSet as string + " seam edges | add or remove edges, then Create Auto Seam.")
+                else setStatus "Preview failed. Run Analyse Auto Seam again."
                 ok
             )
+        )
+
+        -- Decide what Create means for the current selection.
+        --   #auto  the Analyse result replaces the seams
+        --   #set   the selection is an edit of what was shown: it is the seam set
+        --   #add   the selection is a fresh pick: it joins the existing seams
+        --   #none  nothing new is selected and custom seams must not be lost
+        fn seamPlan selectionData =
+        (
+            local node = activeUnwrapNode()
+            if seamShownNode != node do
+            (
+                seamShownEdges = undefined
+                seamHasCustom = false
+            )
+            local plan = #(#auto, #{})
+            if seamHasCustom do plan = #(#none, #{})
+
+            local picked = #{}
+            if selectionData != undefined and selectionData.count >= 3 do
+                if selectionData[1] == 2 do picked = copy selectionData[3]
+
+            if not picked.isEmpty and not (seamSameEdges picked seamLeftoverEdges) do
+            (
+                local leftover = false
+                if seamShownEdges != undefined do
+                (
+                    -- Unfold and Stitch renumber UV edges. An untouched selection
+                    -- from before that is stale, not a new pick.
+                    if not (nativeAutoSeamSameLoops seamShownLoops (nativeAutoSeamReadLoops())) do
+                    (
+                        leftover = seamSameEdges picked seamShownEdges
+                        seamShownEdges = undefined
+                    )
+                )
+                if not leftover do
+                (
+                    if seamShownEdges == undefined then plan = #(#add, picked)
+                    else if seamSameEdges picked seamShownEdges then
+                    (
+                        if seamHasCustom do plan = #(#set, picked)
+                    )
+                    else
+                    (
+                        -- Ctrl/Alt+click keeps most of the shown edges selected.
+                        -- A plain click or a new window drops them.
+                        local removed = (seamShownEdges - picked).numberSet
+                        if removed * 2 <= seamShownEdges.numberSet then plan = #(#set, picked)
+                        else if seamShownPending then plan = #(#set, seamShownEdges + picked)
+                        else plan = #(#add, picked)
+                    )
+                )
+            )
+            plan
         )
 
         fn seamApply =
         (
             local node = activeUnwrapNode()
-            if not seamAnalysisValid or seamAnalysisNode != node then
+            local selectionData = undefined
+            local plan = #(#none, #{})
+            local ready = ensureUnwrapReady()
+            if ready do
             (
-                setStatus "AUTO SEAM: Generate first."
+                selectionData = getCurrentSelectionAsVertices()
+                plan = seamPlan selectionData
+            )
+            local useAuto = (plan[1] == #auto)
+
+            if not ready then false
+            else if plan[1] == #none then
+            (
+                restoreUVSelection selectionData
+                setStatus "Your seams are kept. Select edges to add, or run Analyse Auto Seam to start again."
                 false
             )
-            else if seamSuggestedGeomPairs == undefined or seamSuggestedGeomPairs.count < 1 then
+            else if useAuto and (not seamAnalysisValid or seamAnalysisNode != node or seamSuggestedGeomPairs == undefined or seamSuggestedGeomPairs.count < 1) then
             (
-                setStatus "AUTO SEAM: nothing to apply."
+                restoreUVSelection selectionData
+                setStatus "Run Analyse Auto Seam or select seam edges first."
                 false
             )
-            else if not ensureUnwrapReady() then false
             else
             (
                 local ok = true
-                local appliedCount = 0
                 local confirmedCount = 0
-                local selectionData = getCurrentSelectionAsVertices()
+                local allEdges = undefined
+                local t0 = timeStamp()
 
-                undo "Apply Auto Seams" on
+                undo "Create Auto Seam" on
                 (
                     try
                     (
-                        -- IMPORTANT: do NOT reset UVWs here.  Reset UVWs destroys
-                        -- the current UV topology and displays Max's destructive
-                        -- confirmation dialog.  Instead, remap the worker's geometry
-                        -- edge proposal against the CURRENT UV topology and replace
-                        -- the existing Peel/Pelt seam set directly.
-                        appliedCount = nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs
-
-                        if (not (seamMapCoverageOK seamSuggestedGeomPairs)) or appliedCount < 1 or seamSuggestedUVEdges == undefined or seamSuggestedUVEdges.isEmpty then
+                        -- Do NOT reset UVWs here: that destroys the current UV
+                        -- topology. Only the Peel/Pelt seam set is changed.
+                        local before = seamNativeSeams()
+                        local seamEdges = plan[2]
+                        if useAuto do
                         (
-                            ok = false
+                            nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs allowReuse:true
+                            seamEdges = if seamMapCoverageOK seamSuggestedGeomPairs then copy seamSuggestedUVEdges else #{}
                         )
+
+                        if seamEdges.isEmpty then ok = false
                         else
                         (
                             uv.setTVSubObjectMode 2
-                            uv.selectEdges seamSuggestedUVEdges
+                            uv.selectEdges seamEdges
+                            -- true replaces the seam set, false adds to it.
+                            uv.peltEdgeSelToSeam (plan[1] != #add)
+                            local now = seamNativeSeams()
 
-                            -- true = REPLACE the existing seam set; it does not add
-                            -- these edges to stale seams from a previous operation.
-                            uv.peltEdgeSelToSeam true
+                            -- Seams that must survive: all of them when adding;
+                            -- when editing, any made with Max's own tools since.
+                            local keep = #{}
+                            if plan[1] == #add do keep = before
+                            if plan[1] == #set and seamShownEdges != undefined and not seamShownPending do keep = before - seamShownNative
+                            if not (keep - now).isEmpty do
+                            (
+                                uv.setPeltSelectedSeams (now + keep)
+                                now = seamNativeSeams()
+                            )
+                            confirmedCount = now.numberSet
+                            ok = (confirmedCount > 0 and (keep - now).isEmpty)
+
+                            -- Every seam as UV edges, so it can be shown and edited.
+                            if ok do
+                            (
+                                if useAuto or keep.isEmpty then allEdges = seamEdges
+                                else if plan[1] == #add and seamShownEdges != undefined and not seamShownPending and (seamSameEdges before seamShownNative) then
+                                    allEdges = seamShownEdges + seamEdges
+                                else
+                                (
+                                    try
+                                    (
+                                        uv.setTVSubObjectMode 2
+                                        uv.peltSeamToEdgeSel true
+                                        allEdges = copy (uv.getSelectedEdges())
+                                        if not (seamEdges - allEdges).isEmpty do allEdges = undefined
+                                    )
+                                    catch(allEdges = undefined)
+                                )
+                            )
                             try(uv.setPeltAlwaysShowSeams true)catch()
-
-                            local confirmed = #{}
-                            try(confirmed = copy (uv.getPeltSelectedSeams()))catch(confirmed = #{})
-                            confirmedCount = confirmed.numberSet
-                            if confirmedCount < 1 do ok = false
-
                             try(uv.updateMap())catch()
                             try(uv.invalidateView())catch()
                             try(redrawViews())catch()
@@ -4386,17 +4739,38 @@ fn RotateUV_Open =
                         ok = false
                     )
 
-                    -- Applying seams should not unexpectedly leave the user in a
-                    -- different UV sub-object selection mode.
                     if selectionData != undefined do restoreUVSelection selectionData
+                    -- After a custom Create, leave every seam selected: Ctrl+click
+                    -- adds and Alt+click removes from the complete set.
+                    if ok do
+                    (
+                        if not useAuto do
+                        (
+                            seamHasCustom = true
+                            seamLeftoverEdges = undefined
+                            if allEdges != undefined do
+                            (
+                                try
+                                (
+                                    uv.setTVSubObjectMode 2
+                                    uv.selectEdges allEdges
+                                )
+                                catch()
+                            )
+                        )
+                        if useAuto do seamHasCustom = false
+                        seamRememberShown allEdges false
+                    )
                 )
 
+                local action = if useAuto then "Auto" else if plan[1] == #add then "Added" else "Edited"
+                format "[Unfold UV AutoSeam] CREATE (%): % edges selected, % seams in total, % s\n" action (if useAuto then seamSuggestedUVEdges.numberSet else plan[2].numberSet) confirmedCount ((timeStamp() - t0) / 1000.0)
                 if ok then
-                    setStatus ("Applied " + confirmedCount as string + " replacement seams. UV mapping preserved. Now press Unfold.")
+                    setStatus (action + ": " + confirmedCount as string + " seams in total. Now press Unfold Seam.")
                 else
                 (
-                    setStatus "Apply seams failed."
-                    messageBox "Unfold UV could not replace the Peel/Pelt seam set with the analyzed proposal. The UV mapping was NOT reset. Undo is available for this Apply operation." title:"Unfold UV - Auto Seam"
+                    setStatus "Create Auto Seam failed."
+                    messageBox "Unfold UV could not create the seams. The UV mapping was NOT reset. Undo is available for this operation." title:"Unfold UV - Auto Seam"
                 )
                 ok
             )
@@ -5116,6 +5490,28 @@ fn RotateUV_Open =
             btn_selElement.state = (v58Mode == 3 and v58Elem)
         )
 
+        -- Follow the UV Editor when its mode changes there (keys 1 2 3 4 or its
+        -- own buttons). Read-only: it never selects a modifier or changes a mode,
+        -- so it cannot close the editor or alter a selection.
+        fn v58SyncSelectionButtons =
+        (
+            if not isBusy do
+            (
+                local current = undefined
+                local mode = 0
+                local elem = false
+                try(current = modPanel.getCurrentObject())catch(current = undefined)
+                if current != undefined and (classOf current == Unwrap_UVW) do
+                (
+                    try(mode = current.getTVSubObjectMode())catch(mode = 0)
+                    try(elem = current.getTVElementMode())catch(elem = false)
+                )
+                local want = #(mode == 1, mode == 2, (mode == 3 and not elem), (mode == 3 and elem))
+                local buttons = #(btn_selVertex, btn_selEdge, btn_selFace, btn_selElement)
+                for i = 1 to 4 do if buttons[i].state != want[i] do buttons[i].state = want[i]
+            )
+        )
+
         fn v58Projection requested =
         (
             uv = resolveUnwrap()
@@ -5130,8 +5526,8 @@ fn RotateUV_Open =
                 local worked = false
                 try
                 (
-                    max modify mode
-                    modPanel.setCurrentObject uv
+                    -- ensureUnwrapReady already made Unwrap UVW current if needed.
+                    -- Setting it again closes the UV Editor.
                     uv.mappingMode nextMode
                     v58ActiveProjection = nextMode
                     worked = true
@@ -5170,8 +5566,8 @@ fn RotateUV_Open =
                 local worked = false
                 try
                 (
-                    max modify mode
-                    modPanel.setCurrentObject uv
+                    -- ensureUnwrapReady already made Unwrap UVW current if needed.
+                    -- Setting it again closes the UV Editor.
                     if v58ActiveProjection != 0 do
                     (
                         uv.mappingMode 0
@@ -5266,6 +5662,7 @@ fn RotateUV_Open =
         on btn_projBox changed state do v58Projection 4
 
         -- V5.8 UV selection modes; Element uses native get/setTVElementMode.
+        on tmr_selectionSync tick do try(v58SyncSelectionButtons())catch()
         on btn_selVertex changed state do v58Selection 1
         on btn_selEdge changed state do v58Selection 2
         on btn_selFace changed state do v58Selection 3
@@ -5317,11 +5714,12 @@ fn RotateUV_Open =
                 "Auto - Compact Fit           Best compact orientation per target shell\n" +
                 "Manual - Selected Edge       Selected edge controls alignment\n" +
                 "Capture Islands              Stores current shell scope for repeated rotation\n" +
-                "Align H / V icons            Orient target shells horizontally / vertically\n" +
-                "Bottom / Top / Left / Right  Align selected shell bounding edges; no selection = all shells\n" +
-                "Row H / Col V                Simple row or column arrangement\n" +
-                "Block H / Block V            Compact landscape / portrait arrangement\n" +
-                "Rescale icon                 Rescale target UV clusters now\n" +
+                "H-Orient / V-Orient          Orient target shells horizontally / vertically\n" +
+                "Bottom/Top/Left/Right Align  Align selected shell bounding edges; no selection = all shells\n" +
+                "H-Row / V-Column             Simple row or column arrangement\n" +
+                "Compact Block-H              Compact landscape arrangement\n" +
+                "Pack Together                Native 3ds Max packing\n" +
+                "Rescale                      Rescale target UV clusters now\n" +
                 "Rotate option                Compact-orient before arranging\n" +
                 "Rescale option               Normalize cluster scale before arranging\n" +
                 "Fill Gaps                    Fit smaller/thinner shells into free spaces\n" +
@@ -5331,15 +5729,15 @@ fn RotateUV_Open =
                 "UV Selection                 Vertex / Edge / Face / Element\n" +
                 "UV Projection                Native Planar/Cylinder/Sphere/Box gizmos\n" +
                 "UV Selection                 Native Vertex/Edge/Face/Element modes\n" +
-                "Generate Auto Seam            Minimal Seams with automatic standard-geometry recognition\n" +
-                "Auto Seam Preview             Select proposed internal seam edges\n" +
-                "Auto Seam Apply               Convert proposal to Peel/Pelt seams\n" +
-                "Unfold icon                   Native LSCM solve from explicit seams\n" +
-                "Optimize icon                 Gentle Unfold3D Optimize\n" +
-                "Straighten UV icon            Rectangularize selected quad-grid UV patches\n" +
-                "Straighten Shell icon         Rectangularize complete selected quad-grid shells\n\n" +
+                "Analyse Auto Seam             Minimal Seams with automatic standard-geometry recognition\n" +
+                "Preview Auto Seam             Select proposed internal seam edges\n" +
+                "Create Auto Seam              Create the seams. Selected edges are added; remove with Alt+click\n" +
+                "Unfold Seam                   Native LSCM solve from explicit seams\n" +
+                "Island Relaxation             Gentle Unfold3D Optimize\n" +
+                "Straighten UV                 Rectangularize selected quad-grid UV patches\n" +
+                "Straighten Shell              Rectangularize complete selected quad-grid shells\n\n" +
                 "PROFESSIONAL AUTO SEAM - SINGLE TOPOLOGY-AWARE MINIMAL-SEAM MODE\n" +
-                "Workflow: Generate -> Preview -> Apply -> Unfold. The seam workflow uses one automatic structural policy instead of user profiles. Hard-surface regions, rounded/tubular forms and freeform fallback are selected internally from geometry. Apply directly replaces the Peel/Pelt seam set without resetting the current UV mapping; then 3ds Max Unfold3D opens the UVs from those seams. True open mesh boundaries are never proposed as seams.\n\n" +
+                "Workflow: Analyse Auto Seam -> Preview Auto Seam -> Create Auto Seam -> Unfold Seam. The seam workflow uses one automatic structural policy instead of user profiles. Hard-surface regions, rounded/tubular forms and freeform fallback are selected internally from geometry. Create Auto Seam directly replaces the Peel/Pelt seam set without resetting the current UV mapping; then 3ds Max Unfold3D opens the UVs from those seams. True open mesh boundaries are never proposed as seams.\n\n" +
                 "STRAIGHTEN\n" +
                 "Straighten UV detects clean rectangular quad-grid topology, finds four logical borders, then rebuilds a straight U/V grid using 3D-proportional spacing while preserving UV area and center. Straighten Shell applies the same solver to complete selected shells. Non-grid topology is skipped unchanged.\n\n" +
                 "ROTATION CENTER\n" +
@@ -5394,23 +5792,23 @@ fn RotateUV_Open =
     rollout rol_UnfoldUV_Stitch "Unfold UV - Stitch Tools"
     (
         label lbl_help "FACE: Step / Multi     EDGE: Src / Tgt" pos:[10,5] width:239 height:14
-        button btn_stitchProgressive "STEP" pos:[12,23] width:40 height:31 tooltip:"Progressive Stitch: select a UV face and click repeatedly to join the next adjacent UV shell. UV edge/vertex selection retains native Stitch."
-        button btn_stitchMulti "MULTI" pos:[74,23] width:40 height:31 tooltip:"Multi-Stitch: one click joins several eligible neighboring UV shells in a single Undo step."
-        button btn_stitchSource "SRC" pos:[136,23] width:40 height:31 tooltip:"Native stitch selected UV boundary edges/vertices towards source, bias 0.0."
-        button btn_stitchTarget "TGT" pos:[198,23] width:40 height:31 tooltip:"Native stitch selected UV boundary edges/vertices towards target, bias 1.0."
+        button btn_stitchProgressive "STEP" pos:[12,23] width:40 height:31 tooltip:"Progressive Stitch"
+        button btn_stitchMulti "MULTI" pos:[74,23] width:40 height:31 tooltip:"Multi-Stitch"
+        button btn_stitchSource "SRC" pos:[136,23] width:40 height:31 tooltip:"Stitch to Source"
+        button btn_stitchTarget "TGT" pos:[198,23] width:40 height:31 tooltip:"Stitch to Target"
         label lbl_stitchStep "Step" pos:[10,56] width:44 height:14 align:#center
         label lbl_stitchMulti "Multi" pos:[73,56] width:43 height:14 align:#center
         label lbl_stitchSource "Source" pos:[132,56] width:48 height:14 align:#center
         label lbl_stitchTarget "Target" pos:[194,56] width:48 height:14 align:#center
-        checkbox chk_stitchAlign "Align" pos:[12,76] width:62 height:16 checked:true tooltip:"Align shells before native stitching."
-        spinner spn_stitchBias "Bias:" pos:[88,76] width:153 fieldWidth:48 range:[0.0,1.0,0.5] type:#float scale:0.05 tooltip:"0 = Source, 0.5 = Average, 1 = Target."
+        checkbox chk_stitchAlign "Align" pos:[12,76] width:62 height:16 checked:true tooltip:"Align"
+        spinner spn_stitchBias "Bias:" pos:[88,76] width:153 fieldWidth:48 range:[0.0,1.0,0.5] type:#float scale:0.05 tooltip:"Bias"
 
         label lbl_stitchScope "Scope" pos:[12,102] width:41 height:14
-        dropdownList ddl_stitchScope "" pos:[58,97] width:181 items:#("Direct Neighbors", "All Connected") selection:1 tooltip:"Direct Neighbors: original shell plus its immediate neighbors only. All Connected: continue through connected geometry."
-        button btn_stitchPreview "Preview" pos:[12,125] width:108 height:23 tooltip:"Find the next eligible geometric boundary without modifying UVs."
-        button btn_stitchSetup "Settings" pos:[132,125] width:108 height:23 tooltip:"Native Autodesk Stitch dialog, requires UV border edge/vertex selection."
-        spinner spn_maxJoins "Max:" pos:[12,154] width:127 fieldWidth:41 range:[1,100,25] type:#integer scale:1 tooltip:"Safety limit for Multi-Stitch; default 25, maximum 100."
-        checkbox chk_confirmMulti "Confirm" pos:[169,155] width:71 height:16 checked:false tooltip:"Ask before Multi-Stitch alters UV mapping."
+        dropdownList ddl_stitchScope "" pos:[58,97] width:181 items:#("Direct Neighbors", "All Connected") selection:1 tooltip:"Stitch Scope"
+        button btn_stitchPreview "Preview" pos:[12,125] width:108 height:23 tooltip:"Preview Stitch"
+        button btn_stitchSetup "Settings" pos:[132,125] width:108 height:23 tooltip:"Stitch Settings"
+        spinner spn_maxJoins "Max:" pos:[12,154] width:127 fieldWidth:41 range:[1,100,25] type:#integer scale:1 tooltip:"Max Joins"
+        checkbox chk_confirmMulti "Confirm" pos:[169,155] width:71 height:16 checked:false tooltip:"Confirm"
 
         -- Quiet, single-line feedback: no separate results group/window.
         dotNetControl lbl_stitchStatus "System.Windows.Forms.Label" pos:[12,178] width:228 height:16
@@ -5445,13 +5843,13 @@ fn RotateUV_Open =
     rollout rol_UnfoldUV_Density "Unfold UV - Pixel Density"
     (
         label lbl_densityHelp "Select UV shell(s) in the Edit UVWs window" pos:[9,6] width:259 height:14
-        spinner spn_textureWidth "W:" pos:[10,27] width:121 fieldWidth:66 range:[16,32768,2048] type:#integer scale:1 tooltip:"Texture width in pixels."
-        spinner spn_textureHeight "H:" pos:[145,27] width:121 fieldWidth:66 range:[16,32768,2048] type:#integer scale:1 tooltip:"Texture height in pixels."
-        dropdownList ddl_densityUnit "Density unit:" pos:[10,54] width:111 items:#("px/cm", "px/m") selection:1 tooltip:"Pixels per centimeter or per meter, using 3ds Max System Units."
-        spinner spn_targetDensity "Target:" pos:[145,59] width:121 fieldWidth:64 range:[0.001,100000.0,10.24] type:#float scale:0.1 tooltip:"Desired pixel density; applied to each selected shell independently."
+        spinner spn_textureWidth "W:" pos:[10,27] width:121 fieldWidth:66 range:[16,32768,2048] type:#integer scale:1 tooltip:"Texture Width"
+        spinner spn_textureHeight "H:" pos:[145,27] width:121 fieldWidth:66 range:[16,32768,2048] type:#integer scale:1 tooltip:"Texture Height"
+        dropdownList ddl_densityUnit "Density unit:" pos:[10,54] width:111 items:#("px/cm", "px/m") selection:1 tooltip:"Density Unit"
+        spinner spn_targetDensity "Target:" pos:[145,59] width:121 fieldWidth:64 range:[0.001,100000.0,10.24] type:#float scale:0.1 tooltip:"Target Density"
         label lbl_measured "Measured: --" pos:[10,88] width:258 height:15
-        button btn_densityGet "Get Density" pos:[10,110] width:121 height:24 tooltip:"Measure the selected UV shells; does not change their UVs."
-        button btn_densityApply "Apply Density" pos:[145,110] width:121 height:24 tooltip:"Scale each selected UV shell to target pixels per physical unit (Undo enabled). Does not pack or move shells."
+        button btn_densityGet "Get Density" pos:[10,110] width:121 height:24 tooltip:"Get Density"
+        button btn_densityApply "Apply Density" pos:[145,110] width:121 height:24 tooltip:"Apply Density"
         label lbl_densityStatus "Ready. Select a UV shell." pos:[10,143] width:260 height:20
 
         on btn_densityGet pressed do

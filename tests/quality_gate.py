@@ -509,6 +509,68 @@ def run_worker(worker, obj, seam, extra=None):
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
+def unfold_flat(pos, tris, tol=2e-3):
+    """Hinge a chart open in the plane. Returns UVs only if every shared edge
+    closes, i.e. the chart lies flat with no stretch at all; otherwise None.
+
+    A chart with holes is acceptable exactly when this succeeds (the body of a
+    box with its blocks cut off). A closed band round a cylinder has the same
+    topology, does not close here, and stays a failure.
+    """
+    owner = {}
+    for i, f in enumerate(tris):
+        for k in range(3):
+            owner.setdefault(tuple(sorted((f[k], f[(k+1) % 3]))), []).append(i)
+    pos = np.asarray(pos, float)
+    size = float(np.linalg.norm(np.ptp(pos, axis=0)))
+    # A chart lying in one plane is simply projected and its edges measured.
+    # Hinging a long frame through sliver triangles only adds up rounding noise.
+    normal = sum(np.cross(pos[g]-pos[e], pos[h]-pos[e]) for e, g, h in tris)
+    if np.linalg.norm(normal) > 0:
+        normal = normal / np.linalg.norm(normal)
+        u = np.cross(normal, np.eye(3)[int(np.argmin(np.abs(normal)))])
+        u = u / np.linalg.norm(u)
+        flat = np.stack([pos @ u, pos @ np.cross(normal, u)], axis=1)
+        if all(abs(np.linalg.norm(flat[e]-flat[g]) - np.linalg.norm(pos[e]-pos[g]))
+               <= 0.002 * np.linalg.norm(pos[e]-pos[g]) for e, g in owner):
+            return flat
+    a, b, c = tris[0]
+    L = np.linalg.norm(pos[b]-pos[a])
+    if L <= 0:
+        return None
+    x = float((pos[c]-pos[a]) @ (pos[b]-pos[a]) / L)
+    uv = np.full((len(pos), 2), np.nan)
+    uv[a] = 0, 0
+    uv[b] = L, 0
+    uv[c] = x, math.sqrt(max(0.0, float((pos[c]-pos[a]) @ (pos[c]-pos[a])) - x*x))
+    todo, seen = [0], {0}
+    while todo:
+        i = todo.pop()
+        f = tris[i]
+        for k in range(3):
+            p, q = f[k], f[(k+1) % 3]
+            for j in owner[tuple(sorted((p, q)))]:
+                if j == i:
+                    continue
+                w = next(v for v in tris[j] if v != p and v != q)
+                d = pos[p]-pos[q]
+                L = np.linalg.norm(d)
+                if L <= 0:
+                    return None
+                along = float((pos[w]-pos[q]) @ d / L)
+                h = float(np.linalg.norm(np.cross(pos[w]-pos[q], d)) / L)
+                u = (uv[p]-uv[q]) / L
+                at = uv[q] + u*along + np.array([-u[1], u[0]])*h
+                if np.isnan(uv[w][0]):
+                    uv[w] = at
+                elif np.linalg.norm(uv[w]-at) > tol*size:
+                    return None
+                if j not in seen:
+                    seen.add(j)
+                    todo.append(j)
+    return uv
+
+
 def measure(ev, obj, seam):
     V, F = ev.read_obj(obj)
     seams = ev.read_seams(seam)
@@ -530,10 +592,13 @@ def measure(ev, obj, seam):
                          for a, b, c in tris))
         total_area += area
         if not (chi == 1 and loops == 1):
-            nd += 1
-            nd_area += area
-            continue
-        uv = ev.lscm(pos, tris)
+            uv = unfold_flat(pos, tris)
+            if uv is None:
+                nd += 1
+                nd_area += area
+                continue
+        else:
+            uv = ev.lscm(pos, tris)
         if uv is None:
             unsolved += 1
             continue
