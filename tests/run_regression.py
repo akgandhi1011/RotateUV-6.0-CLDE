@@ -119,15 +119,20 @@ def invalid_input_tests(worker, folder):
         inp, out = folder / f"invalid_{label}.obj", folder / f"invalid_{label}.seams"
         inp.write_text(body)
         proc = subprocess.run([str(worker), str(inp), str(out)], capture_output=True, text=True, timeout=20)
-        if proc.returncode == 0 or out.exists():
-            raise AssertionError(f"Invalid OBJ unexpectedly succeeded: {label}")
+        if label.startswith("junk"):                 # not a model file at all
+            if proc.returncode == 0 or out.exists():
+                raise AssertionError(f"Invalid OBJ unexpectedly succeeded: {label}")
+        # Since V4.0.4.14 damaged geometry is worked around, never refused. A lone
+        # bad triangle has nothing to cut.
+        elif proc.returncode != 0 or "SEAMS 0" not in out.read_text().split("\n"):
+            raise AssertionError(f"Damaged OBJ not handled: {label}: {proc.returncode} {proc.stderr}")
     valid = folder / "relative_indices.obj"
     valid.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n")
     call_worker(worker, valid, folder / "relative_indices.seams")
     valid_quad = folder / "valid_polygon_quad.obj"
     valid_quad.write_text("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n")
     call_worker(worker, valid_quad, folder / "valid_polygon_quad.seams")
-    print(f"PASS | {len(cases)} malformed OBJ cases rejected; negative indices and n-gon supported")
+    print(f"PASS | {len(cases)} damaged or malformed OBJ cases handled; negative indices and n-gon supported")
 
 
 def main():

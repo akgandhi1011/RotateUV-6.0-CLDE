@@ -535,3 +535,40 @@ had the same effect, because their flat faces were too small to be recognised.
 
 Not covered: very small boxes (under about 1 unit) exported with rounded
 coordinates can still fall back to the older path (5 of 600 random boxes).
+
+## V4.0.4.14 - OilTank: the cap height no longer changes the seams
+
+Above about half the radius the dome's own rings passed the 20 degree crease
+limit, so the tank was cut at 4 to 8 rings; near a half ball it fell through to
+the sphere planner. Blended and rotated tanks were unstable at any cap height.
+
+`tryCappedTank` reads the shape ring by ring from pole to pole: a straight round
+wall with a bulging cap at each end gets its two rims and one straight line.
+The line follows the tank's first column. Before, it was picked among equal
+columns by rounding noise, so it moved (41-53 domed, 44-56 flat on the reference).
+
+- OilTank, Capsule and Spindle share the shape, so Capsule now has this layout too.
+- `tests/test_capped_tank.py`: 1530 tanks; the cut edges must be identical at every
+  cap height, in any pose, and from triangles.
+- 97 of 100 other models unchanged; the other three are domed OilTanks whose line
+  moved to the first column.
+
+A cap close to a half ball is still one piece, so it stretches towards its rim.
+
+### Also in V4.0.4.14 - a model is never refused
+
+- Repeated points, self-touching polygons, polygons without area, unreadable points
+  and bad indices no longer stop the worker (exit 4). Before, 55% of 1500 damaged
+  test models were refused.
+- A part no planner can handle falls back to a plain plan (`FAILED_COMPONENTS`
+  counts them). `--safe` uses only that plan. Exit 9 is gone: an edge that is not
+  on a polygon is left out of the result.
+- `openRegionShortest` replaces the last-resort net, which shredded rough models
+  (1939 cuts on an 1800-polygon rock, now 42) and took minutes on large ones.
+- `tests/test_broken_models.py`: 1500 damaged models and 24 rough ones.
+
+Unfold UV 5.9.5: Esc stops Auto UV, Check, Analyse, Preview, Create, Unfold, Relax
+and Straighten, and ends the worker if it is running. Auto Seam problems are shown
+in the prompt line and the Listener, not in a window.
+
+Not covered: a block with hundreds of tunnels can still take about half a minute.

@@ -113,7 +113,11 @@ def main():
         print('PASS Windows high-resolution native chamferbox: 204 selectable seam cuts')
 
         bad = t/'malformed.obj'
+        # Damaged geometry is worked around since V4.0.4.14; only unreadable text is refused.
         bad.write_text('v 0 0 0\nf 1 2 3\n')
+        got = call([worker, bad, t/'damaged.seams'])
+        assert got.returncode == 0 and 'SEAMS 0' in (t/'damaged.seams').read_text(), 'Damaged OBJ not handled'
+        bad.write_text('v 0 0 0\nf 1oops 2 3\n')
         got = call([worker, bad, t/'bad.seams'])
         assert got.returncode != 0, 'Malformed OBJ unexpectedly accepted'
         got = call([worker, '--stage32-feature-net'])

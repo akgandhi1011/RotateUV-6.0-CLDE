@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-#define RUV_AUTOSEAM_VERSION "4.0.4.13-optionA-rc1"
+#define RUV_AUTOSEAM_VERSION "4.0.4.14-optionA-rc1"
 // Build switch: repair every path, or only the unrecognized fallback.
 #ifndef RUV_DISK_REPAIR_ALL
 #define RUV_DISK_REPAIR_ALL 1
@@ -143,20 +143,48 @@ static std::vector<std::array<int,3>> splitPolygon(const std::vector<Vec3>&verti
     return out;
 }
 
+// A polygon as damaged models have them: repeated points dropped, and one that
+// touches itself taken apart at that point. Every edge left is one of its own.
+static std::vector<std::vector<ObjCorner>> simpleLoops(const std::vector<ObjCorner>&cs,size_t vertexCount)
+{
+    std::vector<std::vector<ObjCorner>> out;
+    std::vector<ObjCorner> path; std::unordered_map<int,size_t> where;
+    for(const auto&c:cs) if(c.v<1||(size_t)c.v>vertexCount) return out;
+    for(const auto&c:cs){
+        auto it=where.find(c.v);
+        if(it==where.end()){where[c.v]=path.size();path.push_back(c);continue;}
+        const size_t from=it->second;
+        if(path.size()-from>=3) out.emplace_back(path.begin()+from,path.end());
+        for(size_t k=from+1;k<path.size();++k) where.erase(path[k].v);
+        path.resize(from+1);
+    }
+    if(path.size()>=3) out.push_back(path);
+    return out;
+}
+static bool hasNoArea(const Vec3&a,const Vec3&b,const Vec3&c){
+    const Vec3 x=b-a,y=c-a; return len2(cross(x,y))<=1e-30*len2(x)*len2(y);
+}
+
 static bool readTriObj(const fs::path&path,ObjMesh&mesh,std::string&err){
     std::ifstream in(path); if(!in){err="Cannot open OBJ: "+path.string();return false;}
-    std::string line;
+    std::string line; std::vector<std::vector<ObjCorner>> polygons;
     while(std::getline(in,line)){
         if(line.size()<2) continue; std::istringstream ss(line); std::string tag; ss>>tag;
         if(tag=="v"){
-            Vec3 p; if(!(ss>>p.x>>p.y>>p.z)){err="Malformed vertex in OBJ.";return false;} mesh.vertices.push_back(p);
+            // An unreadable point keeps its number, so the others keep theirs.
+            Vec3 p; if(!(ss>>p.x>>p.y>>p.z)||!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)) p=mesh.vertices.empty()?Vec3{}:mesh.vertices.back();
+            mesh.vertices.push_back(p);
         }else if(tag=="vt"){
             double u=0,v=0; if(!(ss>>u>>v)){err="Malformed vt in OBJ.";return false;} mesh.tex.push_back({u,v});
         }else if(tag=="f"){
             std::vector<ObjCorner> cs; std::string tok;
             while(ss>>tok){int vi=0,vti=0;if(!parseIndexToken(tok,vi,vti)){err="Malformed face token in OBJ.";return false;}
                 if(vi<0) vi=(int)mesh.vertices.size()+vi+1; if(vti<0) vti=(int)mesh.tex.size()+vti+1; cs.push_back({vi,vti});}
-            if(cs.size()<3 || cs.size()>10000){err="OBJ face must have 3..10000 corners.";return false;}
+            for(auto&c:cs) if(c.vt<0||(size_t)c.vt>mesh.tex.size()) c.vt=0;
+            polygons.push_back(std::move(cs));
+        }
+    }
+    for(const auto&polygon:polygons) for(const auto&cs:simpleLoops(polygon,mesh.vertices.size())){
             // OBJ vertices are still 1-based.  We preserve this numbering while
             // triangulating the polygon for the existing C++ planners.
             if(cs.size()>3) mesh.hasNgons=true;
@@ -168,52 +196,6 @@ static bool readTriObj(const fs::path&path,ObjMesh&mesh,std::string&err){
                 ObjFace f; f.c={{cs[tri[0]],cs[tri[1]],cs[tri[2]]}};
                 mesh.faces.push_back(f);
             }
-        }
-    }
-    if(mesh.vertices.empty()||mesh.faces.empty()){
-        err="OBJ has no vertices/faces.";
-        return false;
-    }
-    // Validate all face references BEFORE buildTopo dereferences them. Bad OBJ
-    // indices previously caused out-of-range reads and could crash the worker.
-    for(size_t i=0;i<mesh.vertices.size();++i){
-        const auto&p=mesh.vertices[i];
-        if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)){
-            err="OBJ vertex "+std::to_string(i+1)+" contains a non-finite coordinate.";
-            return false;
-        }
-    }
-    for(size_t i=0;i<mesh.tex.size();++i){
-        const auto&uv=mesh.tex[i];
-        if(!std::isfinite(uv[0])||!std::isfinite(uv[1])){
-            err="OBJ UV coordinate "+std::to_string(i+1)+" contains a non-finite value.";
-            return false;
-        }
-    }
-    for(size_t fi=0;fi<mesh.faces.size();++fi){
-        const auto&f=mesh.faces[fi];
-        for(int k=0;k<3;k++){
-            const int vi=f.c[k].v, ti=f.c[k].vt;
-            if(vi<1||static_cast<size_t>(vi)>mesh.vertices.size()){
-                err="OBJ face "+std::to_string(fi+1)+" references an invalid vertex index.";
-                return false;
-            }
-            if(ti<0||static_cast<size_t>(ti)>mesh.tex.size()){
-                err="OBJ face "+std::to_string(fi+1)+" references an invalid UV index.";
-                return false;
-            }
-        }
-        const int a=f.c[0].v,b=f.c[1].v,c=f.c[2].v;
-        if(a==b||a==c||b==c){
-            err="OBJ face "+std::to_string(fi+1)+" has repeated vertex indices.";
-            return false;
-        }
-        const Vec3 d1=mesh.vertices[b-1]-mesh.vertices[a-1];
-        const Vec3 d2=mesh.vertices[c-1]-mesh.vertices[a-1];
-        if(len2(cross(d1,d2))<=1e-30*len2(d1)*len2(d2)){
-            err="OBJ face "+std::to_string(fi+1)+" is degenerate (zero-area triangle).";
-            return false;
-        }
     }
     return true;
 }
@@ -246,6 +228,22 @@ static MeshTopo buildTopo(const ObjMesh&m){
         Vec3 cr=cross(p1-p0,p2-p0); double a=0.5*len(cr); t.faceArea[fi]=a;t.totalArea+=a;t.faceNormal[fi]=norm(cr);t.faceCenter[fi]=(p0+p1+p2)/3.0;
         for(int k=0;k<3;k++){EdgeKey e(f.c[k].v,f.c[(k+1)%3].v);auto&ei=t.edges[e];ei.key=e;ei.faces.push_back(fi);}
     }
+    // Triangles without area have no direction of their own. They take the one
+    // across their longest edge, so they never look like a sharp corner.
+    std::vector<int> empty;
+    for(int f=0;f<nf;++f){const auto&c=m.faces[f].c;if(hasNoArea(m.vertices[c[0].v-1],m.vertices[c[1].v-1],m.vertices[c[2].v-1])){empty.push_back(f);t.faceNormal[f]=Vec3{};}}
+    for(size_t before=empty.size()+1;!empty.empty()&&empty.size()<before;){
+        before=empty.size(); std::vector<int> left; std::vector<std::pair<int,Vec3>> found;
+        for(int f:empty){
+            double longest=-1.0; Vec3 n{};
+            for(int k=0;k<3;++k){const int a=m.faces[f].c[k].v,b=m.faces[f].c[(k+1)%3].v;const double l=len(m.vertices[a-1]-m.vertices[b-1]);
+                for(int o:t.edges.at(EdgeKey(a,b)).faces) if(o!=f&&l>longest&&len2(t.faceNormal[o])>0.0){longest=l;n=t.faceNormal[o];}}
+            if(longest>=0.0) found.push_back({f,n}); else left.push_back(f);
+        }
+        for(const auto&x:found) t.faceNormal[x.first]=x.second;
+        empty.swap(left);
+    }
+    for(int f:empty) t.faceNormal[f]=Vec3{0,0,1};
     t.vertexEdges.resize(m.vertices.size()+1);
     for(auto&kv:t.edges){auto&e=kv.second;Vec3 a=m.vertices[e.key.a-1],b=m.vertices[e.key.b-1];e.length=len(b-a);edgeSum+=e.length;edgeCount++;
         e.openBoundary=(e.faces.size()==1); if(e.faces.size()==2){double c=clampd(dot(t.faceNormal[e.faces[0]],t.faceNormal[e.faces[1]]),-1.0,1.0);e.dihedralDeg=std::acos(c)*57.2957795130823208768;} else e.dihedralDeg=180.0;
@@ -970,12 +968,13 @@ static bool pickExactParamLoop(const ObjMesh&m,const MeshTopo&t,const std::unord
         par[vi]=useTheta?theta:phi; targets.push_back(par[vi]);
     }
     const double tol=1e-5; size_t bestN=std::numeric_limits<size_t>::max();
+    struct Along{EdgeKey key;double a,b;}; std::vector<Along> along;   // only edges that run along the parameter
+    for(const auto&kv:t.edges){const auto&e=kv.second;if(e.faces.size()!=2||!cf.count(e.faces[0])||!cf.count(e.faces[1]))continue;
+        auto ia=par.find(e.key.a),ib=par.find(e.key.b);if(ia==par.end()||ib==par.end())continue;
+        if(std::abs(wrapPi(ia->second-ib->second))<2.0*tol) along.push_back({e.key,ia->second,ib->second});}
     for(double target:targets){
         std::set<EdgeKey>cand;
-        for(const auto&kv:t.edges){const auto&e=kv.second;if(e.faces.size()!=2||!cf.count(e.faces[0])||!cf.count(e.faces[1]))continue;
-            auto ia=par.find(e.key.a),ib=par.find(e.key.b);if(ia==par.end()||ib==par.end())continue;
-            if(std::abs(wrapPi(ia->second-target))<tol && std::abs(wrapPi(ib->second-target))<tol)cand.insert(e.key);
-        }
+        for(const auto&e:along) if(std::abs(wrapPi(e.a-target))<tol && std::abs(wrapPi(e.b-target))<tol)cand.insert(e.key);
         if(cand.empty())continue;
         for(auto&ec:edgeConnectedComponents(cand)){
             if(ec.size()<4||!looksLikeClosedLoop(ec))continue;
@@ -1506,43 +1505,88 @@ static bool nonSeparatingCycle(const ObjMesh&m,const MeshTopo&t,const std::vecto
     return true;
 }
 
-static void cutRegionDualSpanningTree(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&region,
-                                      std::set<EdgeKey>&cuts)
+
+// Opens any region with the shortest cuts that let it lie flat in one piece: the
+// loops round its handles, a line between its separate borders, and slits out to
+// its far ends. Works on any shape, so it is the last resort for irregular models.
+// Shortest paths over the points, a spanning tree over the faces that avoids them;
+// what neither uses is exactly what has to be cut.
+static void openRegionShortest(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&region,std::set<EdgeKey>&cuts)
 {
-    std::unordered_set<int> rf(region.begin(),region.end());
-    std::map<EdgeKey,std::vector<int>> shared;
-    for(const auto&kv:t.edges){
-        const auto&e=kv.second;
-        if(cuts.count(e.key)||e.openBoundary) continue;
-        std::vector<int> fs;
-        for(int f:e.faces) if(rf.count(f)) fs.push_back(f);
-        if(fs.size()==2) shared[e.key]=fs;
+    std::unordered_map<int,int> face; for(size_t i=0;i<region.size();++i) face[region[i]]=(int)i;
+    struct Side{int f,g;}; std::map<EdgeKey,Side> inner; std::set<EdgeKey> border; double area=0.0;
+    std::map<int,std::vector<std::pair<int,double>>> next;
+    for(int f:region){ area+=t.faceArea[f];
+        for(int k=0;k<3;++k){
+            const EdgeKey e(m.faces[f].c[k].v,m.faces[f].c[(k+1)%3].v); const auto&i=t.edges.at(e);
+            if(cuts.count(e)||i.faces.size()!=2||!face.count(i.faces[0])||!face.count(i.faces[1])){border.insert(e);continue;}
+            if(!inner.emplace(e,Side{face[i.faces[0]],face[i.faces[1]]}).second||i.triangulationDiagonal) continue;
+            const double w=i.length*(1.0-0.25*clampd(i.dihedralDeg/90.0,0.0,1.0))+1e-12*t.avgEdge;
+            next[e.a].push_back({e.b,w}); next[e.b].push_back({e.a,w});
+        }}
+    std::set<int> onCut; std::map<int,std::vector<int>> rim;
+    for(const auto&e:border){rim[e.a].push_back(e.b);rim[e.b].push_back(e.a);}
+    // A small hole may stay inside a piece. For the count of loose ends it is one
+    // point, so a cut can pass it but need not lead to it.
+    std::map<int,int> hole; int root=0; double widest=-1.0;
+    for(const auto&x:rim){
+        if(hole.count(x.first)) continue;
+        std::vector<int> q{x.first}; hole[x.first]=x.first; double around=0.0;
+        for(size_t i=0;i<q.size();++i) for(int o:rim[q[i]]){around+=0.5*len(m.vertices[o-1]-m.vertices[q[i]-1]); if(hole.emplace(o,x.first).second) q.push_back(o);}
+        if(around>widest){widest=around;root=x.first;}
+        if(around>0.35*std::sqrt(std::max(area,0.0))) for(int v:q) onCut.insert(v);
     }
-    std::unordered_map<int,std::vector<std::pair<int,EdgeKey>>> adj;
-    for(const auto&kv:shared){
-        adj[kv.second[0]].push_back({kv.second[1],kv.first});
-        adj[kv.second[1]].push_back({kv.second[0],kv.first});
-    }
-    std::set<EdgeKey> keep;
-    std::unordered_set<int> seen;
-    if(!region.empty()){
-        std::queue<int> q; q.push(region[0]); seen.insert(region[0]);
+    auto point=[&](int v){auto it=hole.find(v);return it==hole.end()||onCut.count(v)?v:it->second;};
+
+    // Shortest paths from the given points; along an existing border it costs nothing.
+    using Q=std::pair<double,int>;
+    auto reach=[&](const std::vector<int>&from,std::map<int,double>&d,std::map<int,int>&back,bool alongRim){
+        std::priority_queue<Q,std::vector<Q>,std::greater<Q>> q; int far=0; double most=-1.0;
+        for(int v:from){d[v]=0.0;q.push({0.0,v});}
         while(!q.empty()){
-            // Take the whole source polygon before crossing to the next one, so
-            // the tree never has to be cut along a triangulation diagonal.
-            std::vector<int> poly{q.front()}; q.pop();
-            for(size_t i=0;i<poly.size();++i)
-                for(const auto&pr:adj[poly[i]])
-                    if(t.edges.at(pr.second).triangulationDiagonal&&!seen.count(pr.first)){ seen.insert(pr.first); poly.push_back(pr.first); }
-            for(int f:poly) for(const auto&pr:adj[f]) if(!seen.count(pr.first)){
-                keep.insert(pr.second);
-                std::vector<int> next{pr.first}; seen.insert(pr.first); q.push(pr.first);
-                for(size_t i=0;i<next.size();++i) for(const auto&pd:adj[next[i]])
-                    if(t.edges.at(pd.second).triangulationDiagonal&&!seen.count(pd.first)){ seen.insert(pd.first); next.push_back(pd.first); q.push(pd.first); }
-            }
+            const double c=q.top().first; const int v=q.top().second; q.pop(); if(c!=d[v]) continue;
+            if(c>most){most=c;far=v;}
+            auto go=[&](int o,double w){auto it=d.find(o);if(it==d.end()||c+w<it->second){d[o]=c+w;back[o]=v;q.push({c+w,o});}};
+            if(alongRim){auto it=rim.find(v);if(it!=rim.end())for(int o:it->second)go(o,0.0);}
+            auto it=next.find(v); if(it!=next.end()) for(const auto&x:it->second) go(x.first,x.second);
         }
+        return std::make_pair(far,most);
+    };
+    if(!root) root=m.faces[region[0]].c[0].v;
+    std::map<int,double> d; std::map<int,int> back; reach({root},d,back,true);
+    std::set<EdgeKey> tree; for(const auto&x:back) tree.insert(EdgeKey(x.first,x.second));
+    std::vector<int> up(region.size()); for(size_t i=0;i<up.size();++i) up[i]=(int)i;
+    auto top=[&](int a){while(up[a]!=a){up[a]=up[up[a]];a=up[a];}return a;};
+    std::vector<std::pair<std::pair<int,double>,EdgeKey>> order;         // inside polygons first, near the root last
+    for(const auto&x:inner) if(!tree.count(x.first)){
+        const auto&i=t.edges.at(x.first); auto a=d.find(x.first.a),b=d.find(x.first.b);
+        order.push_back({{i.triangulationDiagonal?0:1,-((a==d.end()?0:a->second)+(b==d.end()?0:b->second)+i.length)},x.first});}
+    std::sort(order.begin(),order.end(),[](const auto&a,const auto&b){return a.first!=b.first?a.first<b.first:a.second<b.second;});
+    std::set<EdgeKey> keep;                                              // tree edges and what closes a loop
+    for(const auto&e:tree) if(inner.count(e)) keep.insert(e);
+    for(const auto&x:order){const auto&i=inner.at(x.second);const int a=top(i.f),b=top(i.g);
+        if(a!=b) up[a]=b; else if(!t.edges.at(x.second).triangulationDiagonal) keep.insert(x.second);}
+    std::map<int,std::set<EdgeKey>> g; for(const auto&e:keep){const int a=point(e.a),b=point(e.b);if(a==b) continue;g[a].insert(e);g[b].insert(e);}
+    std::vector<int> loose; for(const auto&x:g) if(x.second.size()==1&&!onCut.count(x.first)) loose.push_back(x.first);
+    while(!loose.empty()){                                               // dead ends need no cut
+        const int v=loose.back();loose.pop_back(); if(g[v].size()!=1) continue;
+        const EdgeKey e=*g[v].begin(); const int o=point(e.a)==v?point(e.b):point(e.a);
+        g[v].clear(); g[o].erase(e); if(g[o].size()==1&&!onCut.count(o)) loose.push_back(o);
     }
-    for(const auto&kv:shared) if(!keep.count(kv.first)&&!t.edges.at(kv.first).triangulationDiagonal) cuts.insert(kv.first);
+    std::set<EdgeKey> made; for(const auto&x:g) made.insert(x.second.begin(),x.second.end());
+    for(const auto&e:made){onCut.insert(e.a);onCut.insert(e.b);}
+
+    // Slits to the parts far from every cut. A closed blob starts at one far end.
+    const bool bare=onCut.empty();
+    if(bare){std::map<int,double> a;std::map<int,int> b;onCut.insert(reach({root},a,b,false).first);}
+    const double longArm=0.5*std::sqrt(std::max(area,0.0));
+    for(int k=0;k<12;++k){
+        std::map<int,double> a; std::map<int,int> b;
+        const auto far=reach(std::vector<int>(onCut.begin(),onCut.end()),a,b,false);
+        if(!far.first||!(far.second>(made.empty()&&bare?0.0:longArm))) break;
+        for(int v=far.first;b.count(v);v=b[v]){made.insert(EdgeKey(v,b[v]));onCut.insert(v);}
+    }
+    cuts.insert(made.begin(),made.end());
 }
 
 static void enforceDiskRegions(const ObjMesh&m,const MeshTopo&t,const std::unordered_set<int>&compFaces,
@@ -1557,6 +1601,9 @@ static void enforceDiskRegions(const ObjMesh&m,const MeshTopo&t,const std::unord
             regionCutTopology(m,t,r,cuts,chi,b);
             if(b==1&&chi==1) continue;
             ++nonDisk;
+            // The searches below grow with the square of the size, and two rounds of
+            // them settle every sound surface.
+            if(r.size()>1200||iter>=2||chi<-3){const size_t had=cuts.size();openRegionShortest(m,t,r,cuts);if(cuts.size()>had) changed=true;continue;}
 
             std::unordered_set<int> rv,rfSet(r.begin(),r.end());
             for(int f:r) for(const auto&c:m.faces[f].c) rv.insert(c.v);
@@ -1660,10 +1707,10 @@ static void enforceDiskRegions(const ObjMesh&m,const MeshTopo&t,const std::unord
         long long chi=0; int b=0;
         regionCutTopology(m,t,r,cuts,chi,b);
         if(b==1&&chi==1) continue;
-        cutRegionDualSpanningTree(m,t,r,cuts);
+        openRegionShortest(m,t,r,cuts);
         ++forced;
     }
-    if(forced) diag("disk repair: forced spanning-tree net on "+std::to_string(forced)+" region(s)");
+    if(forced) diag("disk repair: shortest opening on "+std::to_string(forced)+" region(s)");
 }
 
 // V3.8: intrinsic-curvature relief slits (conservative post-process).
@@ -2963,6 +3010,93 @@ static bool tryExtrudedBlocks(const ObjMesh&m,const MeshTopo&t,
     return true;
 }
 
+// A straight round wall closed by a bulging cap at each end: OilTank, Capsule,
+// Spindle. Always the two rims and one straight line, however tall the caps are,
+// with or without a blended rim, and turned any way. The shape is read ring by ring
+// from pole to pole, so no crease angle can switch the layout.
+static bool tryCappedTank(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&comp,std::set<EdgeKey>&cuts){
+    if(comp.size()<20) return false;
+    std::map<int,std::set<int>> next;
+    for(int f:comp) for(int k=0;k<3;++k){
+        const int a=m.faces[f].c[k].v,b=m.faces[f].c[(k+1)%3].v;
+        const auto&e=t.edges.at(EdgeKey(a,b));
+        if(e.faces.size()!=2) return false;
+        if(!e.triangulationDiagonal){next[a].insert(b);next[b].insert(a);}
+    }
+    // The poles carry one edge per side; nothing else carries as many.
+    size_t sides=0; std::vector<int> poles;
+    for(const auto&x:next){
+        if(x.second.size()>sides){sides=x.second.size();poles.clear();}
+        if(x.second.size()==sides) poles.push_back(x.first);
+    }
+    if(poles.size()!=2||sides<5) return false;
+    const Vec3 base=m.vertices[poles[0]-1],span=m.vertices[poles[1]-1]-base; const double height=len(span);
+    if(!(height>0.0)) return false;
+    const Vec3 axis=span/height;
+
+    std::vector<std::vector<int>> rings{{poles[0]}};
+    std::set<int> seen{poles[0]};
+    std::vector<double> S{0.0},R{0.0}; double radius=0.0;
+    while(rings.back()[0]!=poles[1]){
+        std::vector<int> ring;
+        for(int v:rings.back()) for(int o:next[v]) if(seen.insert(o).second) ring.push_back(o);
+        if(ring.size()==1&&ring[0]==poles[1]){rings.push_back(ring);S.push_back(height);R.push_back(0.0);break;}
+        if(ring.size()!=sides) return false;
+        double ms=0.0,mr=0.0;
+        for(int v:ring){const Vec3 d=m.vertices[v-1]-base;const double z=dot(d,axis);ms+=z;mr+=len(d-axis*z);}
+        ms/=(double)sides;mr/=(double)sides;
+        const double tol=2e-3*std::max(mr,height*0.01);
+        for(int v:ring){const Vec3 d=m.vertices[v-1]-base;const double z=dot(d,axis);
+            if(std::abs(z-ms)>tol||std::abs(len(d-axis*z)-mr)>tol) return false;}
+        rings.push_back(ring);S.push_back(ms);R.push_back(mr);radius=std::max(radius,mr);
+    }
+    if(seen.size()!=next.size()) return false;
+    const int last=(int)rings.size()-1;
+    int lo=-1,hi=-1;
+    for(int i=1;i<last;++i) if(R[i]>=radius*(1.0-1e-3)){if(lo<0)lo=i;hi=i;}
+    // The last row of a blended rim is almost as wide as the wall, but still slopes.
+    while(lo>=0&&lo<hi&&R[lo+1]-R[lo]>0.004*(S[lo+1]-S[lo])) ++lo;
+    while(lo>=0&&lo<hi&&R[hi-1]-R[hi]>0.004*(S[hi]-S[hi-1])) --hi;
+    if(lo<0||hi==lo||S[hi]-S[lo]<radius*0.02) return false;
+    for(int i=lo;i<=hi;++i) if(R[i]<radius*(1.0-1e-3)) return false;
+    // Each cap rises from the wall to its pole and never turns inward. A cap whose
+    // middle is flat belongs to a rounded cylinder, which has its own rules.
+    auto cap=[&](int pole,int rim){
+        const int step=rim>pole?1:-1; double before=-1.0;
+        for(int i=pole;i!=rim;i+=step){
+            const double out=R[i+step]-R[i],up=(S[i+step]-S[i])*step;
+            if(out<=0.0||up<-1e-4*radius) return false;
+            const double slope=std::atan2(up,out);
+            if(slope<before-0.02) return false;
+            before=std::max(before,slope);
+        }
+        const int second=std::abs(rim-pole)>1?pole+2*step:rim;
+        return std::abs(S[second]-S[pole])>1e-4*radius;
+    };
+    if(!cap(0,lo)||!cap(last,hi)) return false;
+
+    std::set<EdgeKey> result;
+    for(int i:{lo,hi}){
+        const std::set<int> on(rings[i].begin(),rings[i].end()); size_t count=0;
+        for(int v:rings[i]) for(int o:next[v]) if(v<o&&on.count(o)){result.insert(EdgeKey(v,o));++count;}
+        if(count!=sides) return false;
+    }
+    // The line goes down the tank's first column. A shortest-path search would pick
+    // among equal columns by rounding noise, so the line jumped with the cap height.
+    int at=*std::min_element(rings[lo].begin(),rings[lo].end());
+    for(int i=lo;i<hi;++i){
+        int to=-1; double best=0.999;
+        for(int o:next[at]){const double c=dot(norm(m.vertices[o-1]-m.vertices[at-1]),axis);if(c>best){best=c;to=o;}}
+        if(to<0) return false;
+        result.insert(EdgeKey(at,to));
+        if(g_protectedEdges) g_protectedEdges->insert(EdgeKey(at,to));
+        at=to;
+    }
+    cuts.swap(result);
+    diag("capped tank: "+std::to_string(sides)+" sides, wall between rings "+std::to_string(lo)+" and "+std::to_string(hi)+" of "+std::to_string(last));
+    return true;
+}
+
 static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const std::vector<int>&comp,const Profile&p){
     std::set<EdgeKey> structured;
     std::set<EdgeKey> protectedEdges;
@@ -2981,6 +3115,7 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     // Before even that: a lid with a hair-thin groove keeps the groove.
     // An exact rounded box cannot be anything else, whatever its segments.
     if(g_roundedBoxSeams && (matched=ruvTryExactRoundedBox(m,t,comp,structured))) path="rounded-box-region-net";
+    if(!matched && (matched=tryCappedTank(m,t,comp,structured))) path="capped-tank";
     if(!matched && (matched=tryLiddedWall(m,t,comp,structured,true))) path="lidded-wall";
     if(!matched && (matched=tryRibbedPanels(m,t,comp,structured,true))) path="ribbed-panels";
     if(!matched && (matched=tryExtrudedBlocks(m,t,comp,structured,true))) path="extruded-blocks";
@@ -3033,7 +3168,7 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
         // Its pieces lie flat exactly, so holes in them are allowed.
         if(RUV_DISK_REPAIR_ALL && path!="extruded-blocks" && path!="flat-net" && path!="thin-plate") enforceDiskRegions(m,t,cf,structured);
         // Relief slits would add branches to a swept tube's single seam line.
-        if(path!="rounded-box-region-net" && path!="swept-tube" && path!="extruded-blocks" && path!="flat-net" && path!="thin-plate" && path!="lathed" && path!="lidded-wall" && path!="ribbed-panels"){
+        if(path!="rounded-box-region-net" && path!="capped-tank" && path!="swept-tube" && path!="extruded-blocks" && path!="flat-net" && path!="thin-plate" && path!="lathed" && path!="lidded-wall" && path!="ribbed-panels"){
             relieveInteriorCurvature(m,t,cf,structured);
             relieveClosedBags(m,t,cf,structured);
         }
@@ -3046,9 +3181,19 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     // guarantee at all. Repair it here, where there is no verified layout to damage.
     auto legacy=planFeatureAwareLegacy(m,t,comp,p);
     dropDiagonals(legacy);
-    enforceDiskRegions(m,t,cf,legacy);
-    relieveInteriorCurvature(m,t,cf,legacy);
-    relieveClosedBags(m,t,cf,legacy);
+    // Rough, irregular surfaces (rocks, scans, sculpts) have hard edges everywhere,
+    // and cutting those shreds the model. Open such a part as a whole instead.
+    const size_t patches=faceRegionsAfterCuts(m,t,cf,legacy).size();
+    double cutLength=0.0,area=0.0; for(const auto&e:legacy) cutLength+=t.edges.at(e).length; for(int f:comp) area+=t.faceArea[f];
+    const size_t scraps=edgeConnectedComponents(legacy).size();      // cuts that separate nothing
+    if((patches>8&&(comp.size()<patches*60||cutLength>20.0*std::sqrt(area)))||scraps>patches+6){
+        diag("irregular surface: "+std::to_string(patches)+" patches, opened with the shortest cuts");
+        legacy.clear(); openRegionShortest(m,t,comp,legacy);
+    }else{
+        enforceDiskRegions(m,t,cf,legacy);
+        relieveInteriorCurvature(m,t,cf,legacy);
+        relieveClosedBags(m,t,cf,legacy);
+    }
     for(auto it=legacy.begin();it!=legacy.end();){auto ei=t.edges.find(*it);if(ei!=t.edges.end()&&ei->second.openBoundary)it=legacy.erase(it);else ++it;}
     dropDiagonals(legacy);
     g_protectedEdges=nullptr;
@@ -3057,7 +3202,7 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
 
 int main(int argc,char**argv){
     std::vector<std::string> positional;
-    bool diagnoseSurfaces=false;
+    bool diagnoseSurfaces=false,safeMode=false;
     for(int i=1;i<argc;i++){
         const std::string a=argv[i];
         if(a=="--version"){
@@ -3073,6 +3218,7 @@ int main(int argc,char**argv){
             return 2;
         }
         if(a=="--stage32-baseline")continue; // compatibility with existing A/B commands
+        if(a=="--safe"){ safeMode=true; continue; }   // second try after a crash
         if(a=="--verbose"){
             g_verbose=true;
             continue;
@@ -3098,27 +3244,34 @@ int main(int argc,char**argv){
 
     MeshTopo topo=buildTopo(mesh);
     auto comps=faceComponents(mesh);
-    std::set<EdgeKey>allCuts;
+    std::set<EdgeKey>allCuts; int weak=0;
     for(size_t ci=0;ci<comps.size();++ci){
         auto&c=comps[ci];
         if(diagnoseSurfaces) ruvPrintSurfaceReport(ruvRecognizeSurfaces(mesh,topo,c),ci);
-        auto s=planFeatureAware(mesh,topo,c,prof);
+        // A part no planner can handle still gets a plain layout: cut at its hard
+        // edges, and opened until every piece can lie flat.
+        std::set<EdgeKey> s;
+        const std::unordered_set<int> cf(c.begin(),c.end());
+        for(int attempt=safeMode?1:0;attempt<3;++attempt){
+            try{
+                s.clear();
+                if(attempt==0) s=planFeatureAware(mesh,topo,c,prof);
+                else{
+                    g_protectedEdges=nullptr;
+                    for(const auto&kv:topo.edges){const auto&e=kv.second;
+                        if(e.faces.size()==2&&cf.count(e.faces[0])&&!e.triangulationDiagonal&&e.dihedralDeg>50.0) s.insert(e.key);}
+                    if(attempt==1) enforceDiskRegions(mesh,topo,cf,s);
+                }
+                break;
+            }catch(const std::exception&e){
+                ++weak; std::cerr<<"Part "<<ci+1<<": simpler plan used ("<<e.what()<<")\n";
+            }
+        }
         allCuts.insert(s.begin(),s.end());
     }
-    // Never emit an unselectable diagonal from the internal n-gon fan.  The
-    // caller's Unwrap UVW polygon-edge topology is authoritative.  A failed
-    // region proposal is safer than silently applying a broken seam network.
-    if(mesh.hasNgons){
-        int forbidden=0;
-        for(const auto&e:allCuts)
-            if(!mesh.sourceEdges.count(std::make_pair(e.a,e.b))) ++forbidden;
-        if(forbidden){
-            std::cerr<<"Native polygon topology conflict: "<<forbidden
-                     <<" seam edges lie on internal triangulation diagonals. "
-                        "No seam file was produced; previous seams are untouched.\n";
-            return 9;
-        }
-    }
+    // Never emit an edge that is not on one of the caller's polygons.
+    for(auto it=allCuts.begin();it!=allCuts.end();)
+        if(it->a==it->b||!mesh.sourceEdges.count(std::make_pair(it->a,it->b))) it=allCuts.erase(it); else ++it;
 
     std::ofstream out(outputPath);
     if(!out){
@@ -3127,7 +3280,7 @@ int main(int argc,char**argv){
     }
     out<<"RUVSEAM 1\n";
     out<<"COMPONENTS "<<comps.size()<<"\n";
-    out<<"FAILED_COMPONENTS 0\n";
+    out<<"FAILED_COMPONENTS "<<weak<<"\n";
     out<<"UNMATCHED_TRIANGLES 0\n";
     out<<"POLICY PROFESSIONAL_MINIMAL_SEAMS\n";
     out<<"SEAMS "<<allCuts.size()<<"\n";

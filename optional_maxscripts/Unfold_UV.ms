@@ -1,5 +1,5 @@
 ﻿/*
-    Unfold UV V5.9.3 + Native AutoSeam V4.0.4 (integrated editable source)
+    Unfold UV V5.9.5 + Native AutoSeam V4.0.4 (integrated editable source)
     V5.9 adds Auto UV, UV Check and remembered settings.
     Includes V5.8 projection/selection tools, V5.7 custom rotation,
     V5.6 progressive/multi-stitch and V4.0.4 native polygon seam export.
@@ -854,12 +854,26 @@ global UnfoldUV_V59_Last = undefined
 global UnfoldUV_V59_Rows = #()
 
 -- One record per polygon: #(geometry vertices, texture vertices).
+-- Esc stops the running command. Long loops ask now and then; the answer stays
+-- "yes" until the next command starts.
+global UnfoldUV_StopAsked = false
+fn UnfoldUV_StopPressed =
+(
+    if not UnfoldUV_StopAsked do try(if keyboard.escPressed do UnfoldUV_StopAsked = true)catch()
+    UnfoldUV_StopAsked
+)
+fn UnfoldUV_StopCheck n =
+(
+    if (mod n 200) == 0 do if UnfoldUV_StopPressed() do throw "stopped with Esc"
+)
+
 fn UnfoldUV_V59_ReadFaces uvMod =
 (
     local faces = #()
     local total = uvMod.numberPolygons()
     for f = 1 to total do
     (
+        UnfoldUV_StopCheck f
         local gs = #()
         local ts = #()
         local n = 0
@@ -1270,6 +1284,7 @@ fn UnfoldUV_V59_Measure faces positions pts textureSize overlaps:true limit:2.0 
     local real = #()
     for f = 1 to faces.count where pieceOf[f] > 0 do
     (
+        UnfoldUV_StopCheck f
         local ts = faces[f][2]
         local gs = faces[f][1]
         local p = pieceOf[f]
@@ -1308,6 +1323,7 @@ fn UnfoldUV_V59_Measure faces positions pts textureSize overlaps:true limit:2.0 
     local worst = 1.0
     for f = 1 to faces.count where pieceOf[f] > 0 do
     (
+        UnfoldUV_StopCheck f
         local p = pieceOf[f]
         local size = highAt[p] - lowAt[p]
         if (amax size.x size.y) * textureSize < 4.0 and (pts == undefined or realArea[p] > 0.0) do small[f] = true
@@ -1455,7 +1471,7 @@ fn RotateUV_Open =
     try(if rol_RotateUV != undefined and rol_RotateUV.dialogBar do cui.UnRegisterDialogBar rol_RotateUV)catch()
     try(destroyDialog rol_RotateUV)catch()
 
-    rollout rol_RotateUV "Unfold UV 5.9.3"
+    rollout rol_RotateUV "Unfold UV 5.9.5"
     (
         local uv = undefined
         local capturedNode = undefined
@@ -1726,8 +1742,45 @@ fn RotateUV_Open =
 
         fn tellUser txt title:"Unfold UV" =
         (
-            if quietMode then quietReason = txt
-            else messageBox txt title:title
+            if UnfoldUV_StopAsked then quietReason = "stopped with Esc"
+            else if quietMode then quietReason = txt
+            else
+            (
+                -- No window: the line goes under the viewports and to the Listener.
+                local parts = filterString txt "\r\n"
+                local line = ""
+                for p in parts while line.count < 120 do line += (if line == "" then "" else " ") + p
+                format "[Unfold UV] %: %\n" title line
+                try(displayTempPrompt ("Unfold UV: " + line) 8000)catch()
+                setStatus line
+            )
+        )
+
+        -- Runs a command so that Esc stops it cleanly. Max's own Esc is off
+        -- meanwhile: it would cut the script off half way and leave the tool stuck.
+        fn runStoppable action =
+        (
+            UnfoldUV_StopAsked = false
+            local oldEscape = true
+            try(oldEscape = escapeEnable)catch()
+            try(escapeEnable = false)catch()
+            local result = false
+            try(result = action())
+            catch
+            (
+                format "[Unfold UV] stopped: %\n" (getCurrentException())
+                isBusy = false
+                quietMode = false
+                autoRunning = false
+            )
+            try(escapeEnable = oldEscape)catch()
+            if UnfoldUV_StopAsked do
+            (
+                format "[Unfold UV] Stopped with Esc.\n"
+                try(displayTempPrompt "Unfold UV: stopped with Esc." 5000)catch()
+                setStatus "Stopped."
+            )
+            result
         )
 
         fn clearCapture updateButton:true =
@@ -4304,7 +4357,7 @@ fn RotateUV_Open =
                                     (
                                         uv.Unfold3DSolve()
                                         uv.selectFaces faceSel
-                                        uv.Unfold3DOptimize()
+                                        if not UnfoldUV_StopPressed() do uv.Unfold3DOptimize()
                                     )
 
                                     if oldLock != undefined do try(uv.setLock oldLock)catch()
@@ -4461,7 +4514,104 @@ fn RotateUV_Open =
             found
         )
 
-        fn nativeAutoSeamExportOBJ outPath =
+        -- On a primitive or Editable Mesh, Unwrap shows bare triangles. Join them
+        -- back over Max's hidden edges, as "Convert to Editable Poly" would, so the
+        -- planner sees the same polygons. A group that does not close into one
+        -- simple outline keeps its triangles.
+        fn nativeAutoSeamJoinTriangles loops geomToMesh hiddenPairs =
+        (
+            local links = #()
+            for i = 1 to loops.count do
+            (
+                for k = 1 to 3 do
+                (
+                    local a = geomToMesh[loops[i][k]]
+                    local b = geomToMesh[loops[i][if k == 3 then 1 else k + 1]]
+                    if nativeAutoSeamSortedHasPair hiddenPairs a b do append links #((if a < b then a else b), (if a < b then b else a), i, k)
+                )
+            )
+            if links.count > 1 do qsort links nativeAutoSeamComparePairs
+            local parent = for i = 1 to loops.count collect i
+            local inner = #{}
+            local i = 1
+            while i < links.count do
+            (
+                local p = links[i]
+                local q = links[i + 1]
+                if p[1] == q[1] and p[2] == q[2] then
+                (
+                    inner[(p[3] - 1) * 3 + p[4]] = true
+                    inner[(q[3] - 1) * 3 + q[4]] = true
+                    local x = p[3]
+                    local y = q[3]
+                    while parent[x] != x do ( parent[x] = parent[parent[x]]; x = parent[x] )
+                    while parent[y] != y do ( parent[y] = parent[parent[y]]; y = parent[y] )
+                    if x < y then parent[y] = x
+                    else parent[x] = y
+                    i += 2
+                )
+                else i += 1
+            )
+            local members = #()
+            for n = 1 to loops.count do
+            (
+                local x = n
+                while parent[x] != x do x = parent[x]
+                append members #(x, n)
+            )
+            if members.count > 1 do qsort members nativeAutoSeamComparePairs
+            local joined = #()
+            local nextOf = #()
+            local first = 1
+            while first <= members.count do
+            (
+                local last = first
+                local root = members[first][1]
+                while last < members.count and members[last + 1][1] == root do last += 1
+                local outline = #()
+                if last > first do
+                (
+                    local starts = #()
+                    local simple = true
+                    for n = first to last do
+                    (
+                        local t = members[n][2]
+                        for k = 1 to 3 do
+                        (
+                            if not inner[(t - 1) * 3 + k] do
+                            (
+                                local a = loops[t][k]
+                                if nextOf[a] != undefined then simple = false
+                                else
+                                (
+                                    nextOf[a] = loops[t][if k == 3 then 1 else k + 1]
+                                    append starts a
+                                )
+                            )
+                        )
+                    )
+                    if simple and starts.count == (last - first + 3) do
+                    (
+                        local v = starts[1]
+                        local going = true
+                        while going do
+                        (
+                            append outline v
+                            v = nextOf[v]
+                            if v == undefined or v == starts[1] or outline.count > starts.count do going = false
+                        )
+                        if v != starts[1] or outline.count != starts.count do outline = #()
+                    )
+                    for a in starts do nextOf[a] = undefined
+                )
+                if outline.count > 3 then append joined outline
+                else for n = first to last do append joined loops[members[n][2]]
+                first = last + 1
+            )
+            joined
+        )
+
+        fn nativeAutoSeamExportExact outPath =
         (
             local node = activeUnwrapNode()
             if node == undefined then return #(false, "Select exactly one object with Unwrap UVW.", 0, 0)
@@ -4495,6 +4645,7 @@ fn RotateUV_Open =
             local maxGeom = 0
             for f = 1 to polyCount while allGood do
             (
+                UnfoldUV_StopCheck f
                 local n = 0
                 try(n = uv.numberPointsInFace f)catch(n = 0)
                 -- Deleted polygons can stay in the list with no corners. The
@@ -4559,6 +4710,7 @@ fn RotateUV_Open =
             local realTris = 0
             for f = 1 to nf do
             (
+                UnfoldUV_StopCheck f
                 local tri = getFace m f
                 if tri.x != tri.y and tri.y != tri.z and tri.z != tri.x do realTris += 1
             )
@@ -4567,10 +4719,13 @@ fn RotateUV_Open =
                 try(delete m)catch()
                 return #(false, "Unwrap has " + (fanTris as string) + " triangles but the mesh has " + (realTris as string) + ".\n\n" + refreshHint, nv, nf)
             )
+            local onlyTriangles = true
+            for vs in polygonLoops while onlyTriangles do if vs.count != 3 do onlyTriangles = false
             local snapshotEdges = #()
             local usedMesh = #{}
             for f = 1 to nf do
             (
+                UnfoldUV_StopCheck f
                 local tri = getFace m f
                 local a = tri.x as integer
                 local b = tri.y as integer
@@ -4584,9 +4739,9 @@ fn RotateUV_Open =
                 local bcHi = if b < c then c else b
                 local caLo = if c < a then c else a
                 local caHi = if c < a then a else c
-                append snapshotEdges #(abLo, abHi)
-                append snapshotEdges #(bcLo, bcHi)
-                append snapshotEdges #(caLo, caHi)
+                append snapshotEdges #(abLo, abHi, (onlyTriangles and not (getEdgeVis m f 1)))
+                append snapshotEdges #(bcLo, bcHi, (onlyTriangles and not (getEdgeVis m f 2)))
+                append snapshotEdges #(caLo, caHi, (onlyTriangles and not (getEdgeVis m f 3)))
             )
             qsort snapshotEdges nativeAutoSeamComparePairs
             -- Unwrap can keep numbers of vertices removed by a chamfer or
@@ -4646,6 +4801,25 @@ fn RotateUV_Open =
                 format "[Unfold UV AutoSeam] REJECTED: Unwrap uses % vertices (highest %), mesh uses % of %.\n" usedGeom.numberSet maxGeom usedMesh.numberSet nv
                 return #(false, "Unwrap uses " + (usedGeom.numberSet as string) + " vertices but the mesh has " + (usedMesh.numberSet as string) + ".\n\n" + refreshHint, nv, nf)
             )
+            -- Edges that Max hides inside one polygon: both triangles hide them.
+            local hiddenPairs = #()
+            if onlyTriangles and matched do
+            (
+                local i = 1
+                while i <= snapshotEdges.count do
+                (
+                    local p = snapshotEdges[i]
+                    local n = i
+                    local hidden = p[3]
+                    while n < snapshotEdges.count and snapshotEdges[n + 1][1] == p[1] and snapshotEdges[n + 1][2] == p[2] do
+                    (
+                        n += 1
+                        if not snapshotEdges[n][3] do hidden = false
+                    )
+                    if hidden and n == i + 1 do append hiddenPairs p
+                    i = n + 1
+                )
+            )
             snapshotEdges = #()
             if not matched then
             (
@@ -4660,6 +4834,7 @@ fn RotateUV_Open =
             local snapshotArea = 0.0
             for f = 1 to nf do
             (
+                UnfoldUV_StopCheck f
                 local tri = getFace m f
                 local a = getVert m (tri.x as integer)
                 local b = getVert m (tri.y as integer)
@@ -4689,6 +4864,12 @@ fn RotateUV_Open =
             (
                 try(delete m)catch()
                 return #(false, "Snapshot/Unwrap polygon geometry mismatch. No seams generated.", nv, nf)
+            )
+
+            if hiddenPairs.count > 0 do
+            (
+                polygonLoops = nativeAutoSeamJoinTriangles polygonLoops geomToMesh hiddenPairs
+                format "[Unfold UV AutoSeam] Primitive or mesh: % triangles joined into % polygons.\n" polyCount polygonLoops.count
             )
 
             local out = undefined
@@ -4724,6 +4905,180 @@ fn RotateUV_Open =
             )
             format "[Unfold UV AutoSeam] Native polygon OBJ export: % polygons, % geometry vertices, % fan triangles, file=%\n" polyCount nv fanTris outPath
             #(true, "Native polygon input, " + polyCount as string + " faces", nv, fanTris)
+        )
+
+        -- When the exact match fails: the best that can be read. Corners without a
+        -- usable point are left out; the worker copes with whatever remains. Every
+        -- seam still lies on a polygon edge of this Unwrap.
+        fn nativeAutoSeamExportLoose outPath =
+        (
+            local node = activeUnwrapNode()
+            local m = undefined
+            if node != undefined do try(m = snapshotAsMesh node)catch(m = undefined)
+            local nv = 0
+            local nf = 0
+            if m != undefined do
+            (
+                try(nv = getNumVerts m)catch(nv = 0)
+                try(nf = getNumFaces m)catch(nf = 0)
+            )
+            local polyCount = 0
+            try(polyCount = uv.numberPolygons())catch(polyCount = 0)
+            if nv < 3 or polyCount < 1 then
+            (
+                if m != undefined do try(delete m)catch()
+                #(false, "This object has no polygons to work on.", nv, nf)
+            )
+            else
+            (
+                local loops = #()
+                local used = #{}
+                local top = 0
+                for f = 1 to polyCount do
+                (
+                    UnfoldUV_StopCheck f
+                    local n = 0
+                    try(n = uv.numberPointsInFace f)catch(n = 0)
+                    local vs = #()
+                    for k = 1 to n do
+                    (
+                        local g = 0
+                        try(g = uv.getVertexGeomIndexFromFace f k)catch(g = 0)
+                        if g >= 1 and g <= 4 * nv + 1000 do append vs g
+                    )
+                    if vs.count >= 3 do
+                    (
+                        append loops vs
+                        for g in vs do
+                        (
+                            used[g] = true
+                            if g > top do top = g
+                        )
+                    )
+                )
+                -- Point numbers as they are, or lined up in order where they have gaps.
+                local place = #()
+                if top <= nv then ( for g = 1 to top do place[g] = g )
+                else
+                (
+                    local meshUsed = #{}
+                    for f = 1 to nf do
+                    (
+                        local tri = getFace m f
+                        meshUsed[tri.x as integer] = true
+                        meshUsed[tri.y as integer] = true
+                        meshUsed[tri.z as integer] = true
+                    )
+                    local list = meshUsed as array
+                    local rank = 0
+                    for g = 1 to top do
+                    (
+                        if used[g] do rank += 1
+                        place[g] = list[if rank < 1 then 1 else if rank > list.count then list.count else rank]
+                    )
+                )
+                local out = undefined
+                local wrote = false
+                if loops.count > 0 do try
+                (
+                    out = createFile outPath
+                    for g = 1 to top do
+                    (
+                        local p = getVert m place[g]
+                        format "v % % %\n" p.x p.y p.z to:out
+                    )
+                    for vs in loops do
+                    (
+                        format "f" to:out
+                        for g in vs do format " %" g to:out
+                        format "\n" to:out
+                    )
+                    wrote = true
+                )
+                catch(wrote = false)
+                if out != undefined do try(close out)catch()
+                try(delete m)catch()
+                if wrote do format "[Unfold UV AutoSeam] Approximate export: % of % polygons\n" loops.count polyCount
+                #(wrote, (if wrote then "approximate" else "The model could not be written to the temporary folder."), nv, nf)
+            )
+        )
+
+        fn nativeAutoSeamExportOBJ outPath =
+        (
+            local answer = nativeAutoSeamExportExact outPath
+            if not answer[1] do
+            (
+                format "[Unfold UV AutoSeam] Exact export not possible: %\n" answer[2]
+                -- Modifiers above the Unwrap can change the mesh. Look below them.
+                local node = activeUnwrapNode()
+                local upper = #()
+                if node != undefined do
+                (
+                    local below = false
+                    for o in node.modifiers while not below do
+                    (
+                        if o == uv then below = true
+                        else try(if o.enabled do append upper o)catch()
+                    )
+                    if not below do upper = #()
+                )
+                local problem = ""
+                try
+                (
+                    if upper.count > 0 do
+                    (
+                        for o in upper do o.enabled = false
+                        answer = nativeAutoSeamExportExact outPath
+                    )
+                    if not answer[1] do answer = nativeAutoSeamExportLoose outPath
+                )
+                catch(problem = getCurrentException())
+                for o in upper do try(o.enabled = true)catch()
+                if problem != "" do throw problem
+            )
+            answer
+        )
+
+        -- Runs the planner in the background and watches for Esc. Returns its exit
+        -- code, or undefined when it was stopped.
+        fn nativeAutoSeamRunWorker worker inPath outPath logPath extra:"" =
+        (
+            local code = -1
+            local proc = undefined
+            try(deleteFile outPath)catch()
+            try
+            (
+                proc = dotNetObject "System.Diagnostics.Process"
+                proc.StartInfo.FileName = worker
+                proc.StartInfo.Arguments = "\"" + inPath + "\" \"" + outPath + "\"" + extra
+                proc.StartInfo.WorkingDirectory = getFilenamePath worker
+                proc.StartInfo.UseShellExecute = false
+                proc.StartInfo.CreateNoWindow = true
+                proc.Start()
+            )
+            catch(proc = undefined)
+            if proc != undefined then
+            (
+                local stopped = false
+                while not stopped and not proc.HasExited do
+                (
+                    if UnfoldUV_StopPressed() then
+                    (
+                        stopped = true
+                        try(proc.Kill())catch()
+                    )
+                    else proc.WaitForExit 40
+                )
+                if stopped then code = undefined
+                else try(code = proc.ExitCode)catch(code = -1)
+                try(proc.Dispose())catch()
+            )
+            else
+            (
+                local cmd = "\"" + worker + "\" \"" + inPath + "\" \"" + outPath + "\"" + extra + " > \"" + logPath + "\" 2>&1"
+                try(HiddenDOSCommand cmd startpath:(getFilenamePath worker) prompt:"Unfold UV - optimizing native seams..." exitCode:&code)catch(code = -999)
+            )
+            code
         )
 
         -- Sort pairs and drop duplicates.
@@ -4803,6 +5158,14 @@ fn RotateUV_Open =
             else (seamMapFoundTVPairs >= seamMapExpectedTVPairs)
         )
 
+        -- On a complicated model a few planned edges may have no UV edge. The rest
+        -- is still the best answer.
+        fn seamMapUsable geomPairs =
+        (
+            if geomPairs == undefined or geomPairs.count == 0 then false
+            else (seamMapFoundTVPairs > 0 and not seamSuggestedUVEdges.isEmpty)
+        )
+
         -- ORIGINAL full search, unchanged. Used when the fast search is incomplete.
         fn nativeAutoSeamMapGeomPairsFull geomPairs =
         (
@@ -4871,8 +5234,11 @@ fn RotateUV_Open =
             local foundTVPairs = #()
             if not allUVEdges.isEmpty and candidateTVPairs.count > 0 do
             (
+                local tested = 0
                 for eid in allUVEdges do
                 (
+                    tested += 1
+                    if (mod tested 50) == 0 do if UnfoldUV_StopPressed() do throw "stopped with Esc"
                     local edgeVerts = #()
                     try
                     (
@@ -5002,8 +5368,11 @@ fn RotateUV_Open =
                 )
                 catch(nearEdges = #{})
                 checkedEdges = nearEdges.numberSet
+                local tested = 0
                 for eid in nearEdges do
                 (
+                    tested += 1
+                    if (mod tested 50) == 0 do if UnfoldUV_StopPressed() do throw "stopped with Esc"
                     local edgeVerts = #()
                     try
                     (
@@ -5082,7 +5451,12 @@ fn RotateUV_Open =
                     else
                     (
                         seamCacheLoops = undefined
-                        try(count = nativeAutoSeamMapGeomPairsFast geomPairs loops)catch(seamMapFoundTVPairs = 0)
+                        try(count = nativeAutoSeamMapGeomPairsFast geomPairs loops)
+                        catch
+                        (
+                            seamMapFoundTVPairs = 0
+                            if UnfoldUV_StopAsked do throw "stopped with Esc"
+                        )
                         if seamMapCoverageOK geomPairs then seamCacheLoops = loops
                         else
                         (
@@ -5111,7 +5485,8 @@ fn RotateUV_Open =
                     local worker = nativeAutoSeamFindWorker()
                     if worker == undefined then
                     (
-                        tellUser (
+                        if quietMode then quietReason = "RotateUV_AutoSeam.exe was not found"
+                        else messageBox (
                             "RotateUV_AutoSeam.exe was not found.\n\n" +
                             "Build V4.0.4 and place RotateUV_AutoSeam.exe beside this .ms/.mse file or in Scripts/UnfoldUV."
                         ) title:"Unfold UV - Auto Seam"
@@ -5131,27 +5506,29 @@ fn RotateUV_Open =
                         local t1 = t0
                         local t2 = t0
                         setStatus "AUTO SEAM: exporting temporary mesh..."
-                        local exp = nativeAutoSeamExportOBJ inPath
-                        if not exp[1] then
-                        (
-                            tellUser ("Auto Seam export failed.\n\n" + exp[2]) title:"Unfold UV - Auto Seam"
-                            setStatus "AUTO SEAM: export failed."
-                        )
+                        local exp = #(false, "")
+                        try(exp = nativeAutoSeamExportOBJ inPath)
+                        catch(exp = #(false, getCurrentException()))
+                        if not exp[1] then tellUser ("No seams: " + exp[2]) title:"Unfold UV - Auto Seam"
                         else
                         (
-                            local exitCode = -1
                             t1 = timeStamp()
-                            local cmd = "\"" + worker + "\" \"" + inPath + "\" \"" + outPath + "\" > \"" + logPath + "\" 2>&1"
                             setStatus "AUTO SEAM: planning Professional Minimal Seams..."
-                            try(HiddenDOSCommand cmd startpath:(getFilenamePath worker) prompt:"Unfold UV - optimizing native seams..." exitCode:&exitCode)catch(exitCode = -999)
+                            local exitCode = nativeAutoSeamRunWorker worker inPath outPath logPath
+                            -- A crash gets a second try with the plain planner.
+                            if exitCode != undefined do if exitCode != 0 or not doesFileExist outPath do
+                            (
+                                format "[Unfold UV AutoSeam] Worker exit code %, trying the plain planner\n" exitCode
+                                exitCode = nativeAutoSeamRunWorker worker inPath outPath logPath extra:" --safe"
+                            )
                             t2 = timeStamp()
 
-                            if exitCode != 0 or not doesFileExist outPath then
+                            if exitCode == undefined then setStatus "Stopped."
+                            else if exitCode != 0 or not doesFileExist outPath then
                             (
                                 local detail = "Worker exit code: " + exitCode as string
                                 if doesFileExist logPath do detail += "\n\nLog: " + logPath
-                                tellUser ("Native Auto Seam failed.\n\n" + detail) title:"Unfold UV - Auto Seam"
-                                setStatus "AUTO SEAM: worker failed."
+                                tellUser ("No seams: the planner did not finish. " + detail) title:"Unfold UV - Auto Seam"
                             )
                             else
                             (
@@ -5159,13 +5536,19 @@ fn RotateUV_Open =
                                 if parsed[1] then
                                 (
                                     seamSuggestedGeomPairs = parsed[3]
-                                    local mappedCount = nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs
+                                    local mappedCount = 0
+                                    try(mappedCount = nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs)
+                                    catch
+                                    (
+                                        seamMapFoundTVPairs = 0
+                                        seamSuggestedUVEdges = #{}
+                                    )
                                     format "[Unfold UV AutoSeam] ANALYSE time: export % s, EXE % s, edge search % s, total % s\n" ((t1 - t0) / 1000.0) ((t2 - t1) / 1000.0) ((timeStamp() - t2) / 1000.0) ((timeStamp() - t0) / 1000.0)
                                     seamAnalysisNode = activeUnwrapNode()
                                     local nFaces = 0
                                     try(nFaces = uv.numberPolygons())catch(nFaces = 0)
                                     seamAnalysisFaceCount = nFaces
-                                    seamAnalysisValid = (seamMapCoverageOK seamSuggestedGeomPairs)
+                                    seamAnalysisValid = (seamMapUsable seamSuggestedGeomPairs)
                                     format "[Unfold UV AutoSeam] Proposed geometric seams: %, UV preview edges: %, complete mapping: %\n" seamSuggestedGeomPairs.count mappedCount seamAnalysisValid
                                     result = seamAnalysisValid
 
@@ -5178,20 +5561,15 @@ fn RotateUV_Open =
                                     )
                                     else
                                     (
-                                        local detail = "Worker proposed " + (seamSuggestedGeomPairs.count as string) + " geometric seam edges.\n" + \
-                                                       "Found in UV geometry: " + (seamMapGeomMatches as string) + ".\n" + \
-                                                       "UV edge pairs found: " + (seamMapFoundTVPairs as string) + " / " + (seamMapExpectedTVPairs as string) + ".\n\n" + \
-                                                       "An incomplete seam network was rejected to avoid broken or fragmented UV seams. " + \
-                                                       "Check modifier-stack topology / vertex numbering. Your previous seams were not replaced."
+                                        format "[Unfold UV AutoSeam] planned % edges, found % of % UV edges\n" seamSuggestedGeomPairs.count seamMapFoundTVPairs seamMapExpectedTVPairs
                                         seamSuggestedUVEdges = #{}
-                                        setStatus "AUTO SEAM: mapping incomplete; no seams applied."
-                                        tellUser detail title:"Unfold UV - Consolidated Mapping Check"
+                                        if seamSuggestedGeomPairs.count == 0 then tellUser "This object needs no seams." title:"Unfold UV - Auto Seam"
+                                        else tellUser "No seams: the planned edges were not found in the UVs. Your previous seams are kept." title:"Unfold UV - Auto Seam"
                                     )
                                 )
                                 else
                                 (
-                                    tellUser ("Auto Seam result could not be read.\n\n" + parsed[2]) title:"Unfold UV - Auto Seam"
-                                    setStatus "AUTO SEAM: result parse failed."
+                                    tellUser ("No seams: " + parsed[2]) title:"Unfold UV - Auto Seam"
                                 )
                             )
                         )
@@ -5258,7 +5636,7 @@ fn RotateUV_Open =
                     -- Instant when the UVs are unchanged; after Unfold the same
                     -- seams have new UV edge numbers and are looked up again.
                     nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs allowReuse:true
-                    ok = (seamMapCoverageOK seamSuggestedGeomPairs) and not seamSuggestedUVEdges.isEmpty
+                    ok = seamMapUsable seamSuggestedGeomPairs
                     if ok do
                     (
                         uv.setTVSubObjectMode 2
@@ -5374,12 +5752,14 @@ fn RotateUV_Open =
                         if useAuto do
                         (
                             nativeAutoSeamMapGeomPairs seamSuggestedGeomPairs allowReuse:true
-                            seamEdges = if seamMapCoverageOK seamSuggestedGeomPairs then copy seamSuggestedUVEdges else #{}
+                            seamEdges = if seamMapUsable seamSuggestedGeomPairs then copy seamSuggestedUVEdges else #{}
                         )
 
                         if seamEdges.isEmpty then ok = false
                         else
                         (
+                            -- Last moment to stop: nothing has been changed yet.
+                            if UnfoldUV_StopPressed() do throw "stopped with Esc"
                             uv.setTVSubObjectMode 2
                             uv.selectEdges seamEdges
                             -- true replaces the seam set, false adds to it.
@@ -5458,8 +5838,7 @@ fn RotateUV_Open =
                     setStatus (action + ": " + confirmedCount as string + " seams in total. Now press Unfold Seam.")
                 else
                 (
-                    setStatus "Create Auto Seam failed."
-                    tellUser "Unfold UV could not create the seams. The UV mapping was NOT reset. Undo is available for this operation." title:"Unfold UV - Auto Seam"
+                    tellUser "No seams were created. The UVs are unchanged." title:"Unfold UV - Auto Seam"
                 )
                 ok
             )
@@ -6054,7 +6433,7 @@ fn RotateUV_Open =
 
                         undo "Straighten UV Grid" on
                         (
-                            for comp in components do
+                            for comp in components while not (UnfoldUV_StopPressed()) do
                             (
                                 local compOK = false
                                 try(compOK = rectangularizeQuadGrid comp)catch(compOK = false)
@@ -6069,9 +6448,9 @@ fn RotateUV_Open =
                         result = successCount > 0
                         setStatus ("Straighten UV: " + (successCount as string) + " grid patch(es) | " + (skippedCount as string) + " skipped (non-grid).")
 
-                        if successCount == 0 do
+                        if successCount == 0 and not UnfoldUV_StopAsked do
                         (
-                            messageBox "Straighten UV requires a rectangular quad-grid patch.\n\nThe selected UV faces must form one or more clean quad grids with four logical corners. Triangular, radial, branched or irregular topology is left unchanged." title:"Unfold UV - Straighten"
+                            tellUser "Straighten UV requires a rectangular quad-grid patch.\n\nThe selected UV faces must form one or more clean quad grids with four logical corners. Triangular, radial, branched or irregular topology is left unchanged." title:"Unfold UV - Straighten"
                         )
                     )
                 )
@@ -6109,7 +6488,7 @@ fn RotateUV_Open =
 
                         undo "Straighten UV Shells" on
                         (
-                            for islandData in targetIslands do
+                            for islandData in targetIslands while not (UnfoldUV_StopPressed()) do
                             (
                                 local shellOK = false
                                 try(shellOK = rectangularizeQuadGrid islandData[3])catch(shellOK = false)
@@ -6337,8 +6716,7 @@ fn RotateUV_Open =
                     catch
                     (
                         format "[Unfold UV] UV CHECK error: %\n" (getCurrentException())
-                        setStatus "UV Check failed."
-                        messageBox "The UVs could not be read. Select one object with an Unwrap UVW modifier and try again." title:"Unfold UV - UV Check"
+                        tellUser "The UVs could not be read." title:"Unfold UV - UV Check"
                     )
                 )
                 isBusy = false
@@ -6368,6 +6746,19 @@ fn RotateUV_Open =
         fn autoRemoveOwn node =
         (
             while node.modifiers.count > 0 and (node.modifiers[1].name == "Auto UV Base" or node.modifiers[1].name == "Auto UV Poly") do deleteModifier node 1
+        )
+
+        fn autoRemoveFresh node =
+        (
+            try
+            (
+                if node.modifiers.count >= 2 do if classOf node.modifiers[1] == Unwrap_UVW and node.modifiers[2].name == "Auto UV Base" do
+                (
+                    deleteModifier node 1
+                    autoRemoveOwn node
+                )
+            )
+            catch()
         )
 
         -- Collapsed triangles, as at the poles of some primitives.
@@ -6515,7 +6906,7 @@ fn RotateUV_Open =
         fn autoCreate =
         (
             local worked = false
-            for attempt = 1 to 3 while not worked do
+            for attempt = 1 to 3 while not worked and not UnfoldUV_StopAsked do
             (
                 if attempt > 1 do
                 (
@@ -6560,7 +6951,7 @@ fn RotateUV_Open =
             )
             -- Last way: split the UVs along the planned edges. Unfold opens
             -- along existing cuts just as it does along seams.
-            if not worked do
+            if not worked and not UnfoldUV_StopAsked do
             (
                 local why = quietReason
                 try
@@ -6573,7 +6964,7 @@ fn RotateUV_Open =
                     )
                     local state = autoCompareCuts()
                     format "[Unfold UV] AUTO UV direct split: % planned seams still closed, % extra cuts\n" state[2] state[1]
-                    worked = (state[1] == 0 and state[2] == 0)
+                    worked = (state[2] < seamSuggestedGeomPairs.count)
                 )
                 catch(format "[Unfold UV] AUTO UV direct split: %\n" (getCurrentException()))
                 quietReason = if worked then "" else why
@@ -6591,7 +6982,7 @@ fn RotateUV_Open =
             if note == "" do note = autoActivate node
             if note == "" do note = autoAnalyse()
             -- A primitive that cannot be read is tried once more as a poly.
-            if note != "" and not hadUnwrap do
+            if note != "" and not hadUnwrap and not UnfoldUV_StopAsked do
             (
                 local why = note
                 format "[Unfold UV] AUTO UV: % - trying again as poly\n" note
@@ -6617,10 +7008,10 @@ fn RotateUV_Open =
                         note = autoPrepare node true
                         if note == "" do note = autoActivate node
                         if note == "" do note = autoAnalyse()
-                        if note == "" do if (autoCompareCuts())[1] > 0 do note = "old UV cuts could not be cleared"
                     )
                 )
             )
+            if UnfoldUV_StopPressed() do note = "stopped with Esc"
             if note == "" do
             (
                 quietReason = ""
@@ -6628,7 +7019,7 @@ fn RotateUV_Open =
                 if seamSuggestedGeomPairs.count > 0 do worked = autoCreate()
                 -- An old Unwrap can refuse seams where a new one accepts them. Its
                 -- UVs are in one piece here (cut ones were asked about above).
-                if not worked and not renewed do
+                if not worked and not renewed and not UnfoldUV_StopAsked do
                 (
                     local why = quietReason
                     format "[Unfold UV] AUTO UV: this Unwrap accepts no seams, trying a new one\n"
@@ -6639,6 +7030,7 @@ fn RotateUV_Open =
                     else quietReason = why + "; " + note
                     note = ""
                 )
+                if UnfoldUV_StopPressed() do worked = false
                 if worked do
                 (
                     worked = runUnfold3D optimizeOnly:false
@@ -6647,14 +7039,25 @@ fn RotateUV_Open =
                     (
                         try(uv.edit())catch()
                         worked = runUnfold3D optimizeOnly:false
-                        if worked do if (autoCompareCuts())[2] > 0 do
+                        if worked do
                         (
-                            worked = false
-                            quietReason = "Unfold did not open every seam"
+                            -- A few seams left closed is still the best result there is.
+                            local closed = (autoCompareCuts())[2]
+                            if closed > 0 do format "[Unfold UV] AUTO UV: Unfold left % of % seams closed\n" closed seamSuggestedGeomPairs.count
+                            if closed >= seamSuggestedGeomPairs.count do
+                            (
+                                worked = false
+                                quietReason = "Unfold opened no seam"
+                            )
                         )
                     )
                 )
                 if not worked do note = if quietReason != "" then quietReason else "Create or Unfold did not finish"
+            )
+            if UnfoldUV_StopAsked do
+            (
+                note = "stopped with Esc"
+                stopped = true
             )
             #(note == "", note, stopped)
         )
@@ -6781,7 +7184,7 @@ fn RotateUV_Open =
                 local replaceOld = true
                 if nodes.count < 1 then
                 (
-                    messageBox "Select one or more mesh objects, then press Auto UV." title:"Unfold UV - Auto UV"
+                    tellUser "Select one or more mesh objects, then press Auto UV." title:"Unfold UV - Auto UV"
                     go = false
                 )
                 else if nodes.count == 1 then
@@ -6811,6 +7214,7 @@ fn RotateUV_Open =
                     autoRunning = true
                     quietMode = true
                     local single = (nodes.count == 1)
+                    local hadBefore = (autoFindUnwrap nodes[1]) > 0
                     local rows = #()
                     local jobs = #()
                     local doneMods = #()
@@ -6847,31 +7251,41 @@ fn RotateUV_Open =
                                         if outcome[1] do
                                         (
                                             append doneMods uv
-                                            local info = autoDensityPack undefined
+                                            local info = undefined
+                                            try(info = autoDensityPack undefined)
+                                            catch(format "[Unfold UV] AUTO UV %: sizes not measured (%)\n" node.name (getCurrentException()))
                                             -- The density at which this object just fills 0 to 1.
-                                            append jobs #(node, info[1], info[2], info[1] / (info[2] + spn_spacing.value))
+                                            if info != undefined then append jobs #(node, info[1], info[2], info[1] / (info[2] + spn_spacing.value))
+                                            else if not UnfoldUV_StopAsked do
+                                            (
+                                                -- Seams and unfold are fine; only the sizes are unknown.
+                                                try
+                                                (
+                                                    uv.setTVSubObjectMode 3
+                                                    uv.selectFaces #{}
+                                                    undo "Auto UV" on (uv.pack 3 spn_spacing.value true cb_arrRotate.checked true)
+                                                )
+                                                catch()
+                                                append rows #(node, "DONE", "unwrapped and packed, not measured")
+                                            )
+                                            if UnfoldUV_StopAsked do outcome = #(false, "stopped with Esc", true)
                                         )
                                     )
                                     catch(outcome = #(false, getCurrentException(), false))
+                                    if UnfoldUV_StopAsked do outcome = #(false, "stopped with Esc", true)
                                     if outcome[3] do userStopped = true
                                     -- Leave a failed object as it was found.
                                     if not outcome[1] and index == 0 and isValidNode node do
                                     (
-                                        try
-                                        (
-                                            if node.modifiers.count >= 2 do if classOf node.modifiers[1] == Unwrap_UVW and node.modifiers[2].name == "Auto UV Base" do
-                                            (
-                                                deleteModifier node 1
-                                                autoRemoveOwn node
-                                            )
-                                        )
-                                        catch()
+                                        autoRemoveFresh node
                                     )
                                     if not outcome[1] do append rows #(node, (if outcome[3] then "SKIPPED" else "FAILED"), autoShortText outcome[2])
                                 )
-                                try(if keyboard.escPressed do cancelled = true)catch()
+                                if UnfoldUV_StopPressed() do cancelled = true
                             )
 
+                            -- Esc stops the planning; finished objects are still put right.
+                            UnfoldUV_StopAsked = false
                             -- Second pass: one density for all, so the largest object
                             -- fills its square and the others keep the same pixels.
                             local density = undefined
@@ -6917,7 +7331,18 @@ fn RotateUV_Open =
                                     local clean = r[1].isEmpty and r[2].isEmpty and r[3].isEmpty and r[4].isEmpty and not outside
                                     append rows #(job[1], (if clean then "OK" else "CHECK"), txt)
                                 )
-                                catch(append rows #(job[1], "FAILED", autoShortText (getCurrentException())))
+                                catch
+                                (
+                                    if not UnfoldUV_StopAsked then append rows #(job[1], "FAILED", autoShortText (getCurrentException()))
+                                    else if single then
+                                    (
+                                        cancelled = true
+                                        if not hadBefore do autoRemoveFresh job[1]
+                                        append rows #(job[1], "SKIPPED", "stopped with Esc")
+                                        userStopped = true
+                                    )
+                                    else append rows #(job[1], "DONE", "unwrapped; stopped before its size was matched")
+                                )
                             )
                             if density != undefined do
                             (
@@ -6932,7 +7357,14 @@ fn RotateUV_Open =
                         append rows #(nodes[1], "FAILED", autoShortText (getCurrentException()))
                     )
                     try(popPrompt())catch()
-                    if grouped do try(theHold.SuperAccept "Auto UV")catch()
+                    -- One object that already had UVs: put everything back as it was.
+                    local goBack = (cancelled and single and hadBefore)
+                    if grouped do
+                    (
+                        if goBack then try(theHold.SuperCancel())catch(try(theHold.SuperAccept "Auto UV")catch())
+                        else try(theHold.SuperAccept "Auto UV")catch()
+                    )
+                    if cancelled do UnfoldUV_StopAsked = true
                     quietMode = false
                     autoRunning = false
                     for o in nodes do
@@ -6956,8 +7388,12 @@ fn RotateUV_Open =
                         )
                         else
                         (
-                            setStatus "Auto UV stopped."
-                            if not userStopped do messageBox ("Auto UV could not finish.\n\n" + rows[1][3]) title:"Unfold UV - Auto UV"
+                            if rows[1][2] == "DONE" then setStatus "Auto UV done."
+                            else
+                            (
+                                setStatus "Auto UV stopped."
+                                if not userStopped do tellUser ("Auto UV could not finish: " + rows[1][3]) title:"Unfold UV - Auto UV"
+                            )
                         )
                     )
                     else
@@ -7081,8 +7517,10 @@ fn RotateUV_Open =
             )
         )
 
-        on btn_autoUV pressed do runAutoUV()
-        on btn_uvCheck pressed do runUVCheck()
+        fn unfoldNow = (runUnfold3D optimizeOnly:false)
+        fn relaxNow = (runUnfold3D optimizeOnly:true)
+        on btn_autoUV pressed do runStoppable runAutoUV
+        on btn_uvCheck pressed do runStoppable runUVCheck
 
         on btn_alignHoriz pressed do alignCurrentSelection #horizontal
         on btn_alignVert pressed do alignCurrentSelection #vertical
@@ -7139,13 +7577,13 @@ fn RotateUV_Open =
         on btn_customAngle pressed do rotatePro spn_customAngle.value
 
 
-        on btn_seamAnalyze pressed do seamAnalyze()
-        on btn_seamPreview pressed do seamPreview()
-        on btn_seamApply pressed do seamApply()
-        on btn_unfold pressed do runUnfold3D optimizeOnly:false
-        on btn_optimize pressed do runUnfold3D optimizeOnly:true
-        on btn_straightenUV pressed do runStraightenUV()
-        on btn_straightenShell pressed do runStraightenShell()
+        on btn_seamAnalyze pressed do runStoppable seamAnalyze
+        on btn_seamPreview pressed do runStoppable seamPreview
+        on btn_seamApply pressed do runStoppable seamApply
+        on btn_unfold pressed do runStoppable unfoldNow
+        on btn_optimize pressed do runStoppable relaxNow
+        on btn_straightenUV pressed do runStoppable runStraightenUV
+        on btn_straightenShell pressed do runStoppable runStraightenShell
 
         on btn_stitchTools pressed do
         (
@@ -7209,6 +7647,8 @@ fn RotateUV_Open =
                 "Workflow: Analyse Auto Seam -> Preview Auto Seam -> Create Auto Seam -> Unfold Seam. The seam workflow uses one automatic structural policy instead of user profiles. Hard-surface regions, rounded/tubular forms and freeform fallback are selected internally from geometry. Create Auto Seam directly replaces the Peel/Pelt seam set without resetting the current UV mapping; then 3ds Max Unfold3D opens the UVs from those seams. True open mesh boundaries are never proposed as seams.\n\n" +
                 "STRAIGHTEN\n" +
                 "Straighten UV detects clean rectangular quad-grid topology, finds four logical borders, then rebuilds a straight U/V grid using 3D-proportional spacing while preserving UV area and center. Straighten Shell applies the same solver to complete selected shells. Non-grid topology is skipped unchanged.\n\n" +
+                "ESC\n" +
+                "Press or hold Esc to stop Auto UV, Analyse, Preview, Create, Unfold, Relaxation, Straighten or Check.\n\n" +
                 "ROTATION CENTER\n" +
                 "Handled automatically: Island Center in Auto, Edge Center in Manual.\n\n" +
                 "SELECTION SCOPE\n" +
@@ -7432,7 +7872,7 @@ fn RotateUV_Open =
         on btn_row3 pressed do pick 3
         on btn_row4 pressed do pick 4
         on btn_all pressed do pick 5
-        on btn_again pressed do rol_RotateUV.runUVCheck()
+        on btn_again pressed do rol_RotateUV.runStoppable rol_RotateUV.runUVCheck
     )
 
     -- V5.9 report after Auto UV on several objects.
@@ -7464,7 +7904,7 @@ fn RotateUV_Open =
             btn_check.enabled = (isValidNode node)
             if isValidNode node do select node
         )
-        on btn_check pressed do rol_RotateUV.runUVCheck()
+        on btn_check pressed do rol_RotateUV.runStoppable rol_RotateUV.runUVCheck
     )
 
     -- Keep Unfold UV independent from the floating UV Editor.
