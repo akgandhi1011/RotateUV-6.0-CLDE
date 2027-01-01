@@ -1,5 +1,6 @@
 ﻿/*
-    Unfold UV V5.8.1 + Native AutoSeam V4.0.4 (integrated editable source)
+    Unfold UV V5.9.3 + Native AutoSeam V4.0.4 (integrated editable source)
+    V5.9 adds Auto UV, UV Check and remembered settings.
     Includes V5.8 projection/selection tools, V5.7 custom rotation,
     V5.6 progressive/multi-stitch and V4.0.4 native polygon seam export.
     Stitch panel compacted with a minimal one-line status.
@@ -55,7 +56,7 @@ try
 catch(RotateUV_SourceDir = "")
 
 -- Apply topmost once on opening, never in a repeating timer.
--- IMPORTANT: Only change a window actually titled "Unfold UV".
+-- IMPORTANT: Only change a window whose title starts with "Unfold UV".
 -- Do not elevate the 3ds Max main window or a CUI docking host.
 -- This avoids periodic Z-order changes while dragging geometry or UVs.
 fn RotateUV_MakeTopMost ro =
@@ -92,7 +93,7 @@ fn RotateUV_MakeTopMost ro =
                     "    if not candidate or candidate == max_h: break\n" +
                     "    title = ctypes.create_unicode_buffer(256)\n" +
                     "    u.GetWindowTextW(wintypes.HWND(candidate), title, 256)\n" +
-                    "    if title.value.strip() == 'Unfold UV': chosen = candidate\n" +
+                    "    if title.value.strip().startswith('Unfold UV'): chosen = candidate\n" +
                     "    parent = u.GetParent(wintypes.HWND(candidate))\n" +
                     "    if not parent or parent == candidate: break\n" +
                     "    candidate = parent\n" +
@@ -846,13 +847,606 @@ fn UnfoldUV_V52_Apply targetDensity texWidth texHeight unitIndex =
     applied
 )
 
+-- V5.9 UV Check: reads the map and measures it. Nothing here changes a UV.
+global rol_UnfoldUV_Check
+global rol_UnfoldUV_Report
+global UnfoldUV_V59_Last = undefined
+global UnfoldUV_V59_Rows = #()
+
+-- One record per polygon: #(geometry vertices, texture vertices).
+fn UnfoldUV_V59_ReadFaces uvMod =
+(
+    local faces = #()
+    local total = uvMod.numberPolygons()
+    for f = 1 to total do
+    (
+        local gs = #()
+        local ts = #()
+        local n = 0
+        try(n = uvMod.numberPointsInFace f)catch(n = 0)
+        if n >= 3 do
+        (
+            for k = 1 to n do
+            (
+                append gs (uvMod.getVertexGeomIndexFromFace f k)
+                append ts (uvMod.getVertexIndexFromFace f k)
+            )
+        )
+        append faces #(gs, ts)
+    )
+    faces
+)
+
+fn UnfoldUV_V59_ReadPositions uvMod faces =
+(
+    local used = #{}
+    for fc in faces do for t in fc[2] do used[t] = true
+    local positions = #()
+    for t in used do positions[t] = uvMod.getVertexPosition 0 t
+    positions
+)
+
+-- World positions by Unwrap geometry number, or undefined when the mesh no
+-- longer matches the Unwrap. Numbers with gaps are lined up in order, and the
+-- surface area must agree either way.
+fn UnfoldUV_V59_ReadPoints node faces =
+(
+    local answer = undefined
+    local m = undefined
+    try
+    (
+        m = snapshotAsMesh node
+        local used = #{}
+        local top = 0
+        local low = 1
+        for fc in faces do for g in fc[1] do
+        (
+            if g < low do low = g
+            if g > top do top = g
+        )
+        local nv = getNumVerts m
+        local nf = getNumFaces m
+        if low >= 1 and top >= 3 and top <= 4 * nv + 1000 do
+        (
+            for fc in faces do for g in fc[1] do used[g] = true
+            local meshArea = 0.0
+            local meshUsed = #{}
+            for f = 1 to nf do
+            (
+                local tri = getFace m f
+                local a = tri.x as integer
+                local b = tri.y as integer
+                local c = tri.z as integer
+                meshUsed[a] = true
+                meshUsed[b] = true
+                meshUsed[c] = true
+                local pa = getVert m a
+                meshArea += 0.5 * (length (cross ((getVert m b) - pa) ((getVert m c) - pa)))
+            )
+            for attempt = 1 to 2 while answer == undefined do
+            (
+                local pts = undefined
+                if attempt == 1 then
+                (
+                    if top <= nv do
+                    (
+                        pts = #()
+                        for g in used do pts[g] = getVert m g
+                    )
+                )
+                else if used.numberSet == meshUsed.numberSet then
+                (
+                    local order = meshUsed as array
+                    local rank = 0
+                    pts = #()
+                    for g in used do
+                    (
+                        rank += 1
+                        pts[g] = getVert m order[rank]
+                    )
+                )
+                if pts != undefined do
+                (
+                    local flatArea = 0.0
+                    local fanArea = 0.0
+                    for fc in faces where fc[1].count >= 3 do
+                    (
+                        local gs = fc[1]
+                        local o = pts[gs[1]]
+                        local sum = [0.0, 0.0, 0.0]
+                        for k = 2 to gs.count - 1 do
+                        (
+                            local x = cross (pts[gs[k]] - o) (pts[gs[k + 1]] - o)
+                            sum += x
+                            fanArea += 0.5 * (length x)
+                        )
+                        flatArea += 0.5 * (length sum)
+                    )
+                    if (abs (flatArea - meshArea)) <= 0.05 * meshArea or (abs (fanArea - meshArea)) <= 0.05 * meshArea do answer = pts
+                )
+            )
+        )
+    )
+    catch(answer = undefined)
+    if m != undefined do try(delete m)catch()
+    answer
+)
+
+fn UnfoldUV_V59_Root parent start =
+(
+    local x = start
+    while parent[x] != x do
+    (
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    )
+    x
+)
+
+-- Piece number of every polygon. Pieces are joined over shared UV edges;
+-- byVertex:true also joins pieces that only touch at one shared UV vertex.
+fn UnfoldUV_V59_Pieces faces byVertex:false =
+(
+    local parent = for f = 1 to faces.count collect f
+    local seen = #()
+    for f = 1 to faces.count do
+    (
+        local ts = faces[f][2]
+        for k = 1 to ts.count do
+        (
+            local a = ts[k]
+            local b = ts[if k == ts.count then 1 else k + 1]
+            if byVertex then
+            (
+                if seen[a] == undefined then seen[a] = f
+                else
+                (
+                    local ra = UnfoldUV_V59_Root parent seen[a]
+                    local rb = UnfoldUV_V59_Root parent f
+                    if ra != rb do parent[rb] = ra
+                )
+            )
+            else if a != b then
+            (
+                local lo = if a < b then a else b
+                local hi = if a < b then b else a
+                if seen[lo] == undefined do seen[lo] = #()
+                local list = seen[lo]
+                local other = 0
+                local i = 1
+                while i < list.count and other == 0 do
+                (
+                    if list[i] == hi do other = list[i + 1]
+                    i += 2
+                )
+                if other == 0 then
+                (
+                    append list hi
+                    append list f
+                )
+                else
+                (
+                    local ra = UnfoldUV_V59_Root parent other
+                    local rb = UnfoldUV_V59_Root parent f
+                    if ra != rb do parent[rb] = ra
+                )
+            )
+        )
+    )
+    local number = #()
+    local pieceOf = #()
+    local count = 0
+    for f = 1 to faces.count do
+    (
+        if faces[f][2].count < 3 then pieceOf[f] = 0
+        else
+        (
+            local r = UnfoldUV_V59_Root parent f
+            if number[r] == undefined do
+            (
+                count += 1
+                number[r] = count
+            )
+            pieceOf[f] = number[r]
+        )
+    )
+    #(pieceOf, count)
+)
+
+-- Mesh edges where the UVs are cut, as #(low vertex, high vertex).
+fn UnfoldUV_V59_CutEdges faces =
+(
+    local seen = #()
+    local cuts = #()
+    for fc in faces do
+    (
+        local gs = fc[1]
+        local ts = fc[2]
+        for k = 1 to gs.count do
+        (
+            local k2 = if k == gs.count then 1 else k + 1
+            local flip = gs[k] > gs[k2]
+            local ga = if flip then gs[k2] else gs[k]
+            local gb = if flip then gs[k] else gs[k2]
+            local ta = if flip then ts[k2] else ts[k]
+            local tb = if flip then ts[k] else ts[k2]
+            local found = undefined
+            -- A collapsed corner (one vertex twice) is not an edge.
+            if ga == gb then found = undefined
+            else
+            (
+            if seen[ga] == undefined do seen[ga] = #()
+            for r in seen[ga] while found == undefined do if r[1] == gb do found = r
+            if found == undefined then append seen[ga] #(gb, ta, tb, false)
+            else if (found[2] != ta or found[3] != tb) and not found[4] then
+            (
+                found[4] = true
+                append cuts #(ga, gb)
+            )
+            )
+        )
+    )
+    cuts
+)
+
+fn UnfoldUV_V59_PointInside px py ring =
+(
+    local inside = false
+    local q = ring[ring.count]
+    for p in ring do
+    (
+        if (p.y > py) != (q.y > py) do
+        (
+            if px < (q.x - p.x) * (py - p.y) / (q.y - p.y) + p.x do inside = not inside
+        )
+        q = p
+    )
+    inside
+)
+
+-- Do two polygons cover common ground? Touching edges do not count.
+fn UnfoldUV_V59_RingsOverlap ringA ringB =
+(
+    local hit = false
+    for turn = 1 to 2 while not hit do
+    (
+        local a = if turn == 1 then ringA else ringB
+        local b = if turn == 1 then ringB else ringA
+        local n = a.count
+        local way = 0.0
+        for k = 2 to n - 1 do way += (a[k].x - a[1].x) * (a[k + 1].y - a[1].y) - (a[k + 1].x - a[1].x) * (a[k].y - a[1].y)
+        for k = 1 to n while not hit do
+        (
+            -- A point just inside this corner.
+            local p = a[k]
+            local u = a[if k == 1 then n else k - 1]
+            local w = a[if k == n then 1 else k + 1]
+            local corner = (p.x - u.x) * (w.y - p.y) - (w.x - p.x) * (p.y - u.y)
+            local s = if corner * way >= 0 then 0.02 else -0.02
+            hit = UnfoldUV_V59_PointInside (p.x + s * (u.x + w.x - 2.0 * p.x)) (p.y + s * (u.y + w.y - 2.0 * p.y)) b
+        )
+    )
+    if not hit do
+    (
+        local p1 = ringA[ringA.count]
+        for p2 in ringA while not hit do
+        (
+            local q1 = ringB[ringB.count]
+            for q2 in ringB while not hit do
+            (
+                local rx = p2.x - p1.x
+                local ry = p2.y - p1.y
+                local sx = q2.x - q1.x
+                local sy = q2.y - q1.y
+                local d = rx * sy - ry * sx
+                if (abs d) > 1e-6 * ((abs (rx * sy)) + (abs (ry * sx))) do
+                (
+                    local t = ((q1.x - p1.x) * sy - (q1.y - p1.y) * sx) / d
+                    local v = ((q1.x - p1.x) * ry - (q1.y - p1.y) * rx) / d
+                    if t > 0.02 and t < 0.98 and v > 0.02 and v < 0.98 do hit = true
+                )
+                q1 = q2
+            )
+            p1 = p2
+        )
+    )
+    hit
+)
+
+-- #(overlapping polygons, true when every pair was looked at).
+-- A grid keeps it quick: only polygons in the same small square are compared.
+fn UnfoldUV_V59_Overlaps faces positions =
+(
+    local nf = faces.count
+    local x0 = #()
+    local y0 = #()
+    local x1 = #()
+    local y1 = #()
+    local left = 1e30
+    local low = 1e30
+    local right = -1e30
+    local high = -1e30
+    for f = 1 to nf do
+    (
+        local a = 1e30
+        local b = 1e30
+        local c = -1e30
+        local d = -1e30
+        for t in faces[f][2] do
+        (
+            local p = positions[t]
+            if p.x < a do a = p.x
+            if p.y < b do b = p.y
+            if p.x > c do c = p.x
+            if p.y > d do d = p.y
+        )
+        x0[f] = a
+        y0[f] = b
+        x1[f] = c
+        y1[f] = d
+        if a < left do left = a
+        if b < low do low = b
+        if c > right do right = c
+        if d > high do high = d
+    )
+    local bad = #{}
+    local complete = true
+    local span = amax (right - left) (high - low)
+    if nf > 0 and span > 0.0 do
+    (
+        local tiny = span * 1e-5
+        local across = (sqrt (nf as float)) as integer + 1
+        if across > 160 do across = 160
+        local unit = span * 1.0001 / across
+        local cells = for i = 1 to across * across collect #()
+        for f = 1 to nf where faces[f][2].count >= 3 and x1[f] - x0[f] > tiny and y1[f] - y0[f] > tiny do
+        (
+            local ca = ((x0[f] - left) / unit) as integer
+            local cb = ((x1[f] - left) / unit) as integer
+            local ra = ((y0[f] - low) / unit) as integer
+            local rb = ((y1[f] - low) / unit) as integer
+            for r = ra to rb do for c = ca to cb do append cells[r * across + c + 1] f
+        )
+        local rings = #()
+        local looked = 0
+        for cell = 1 to cells.count while complete do
+        (
+            local list = cells[cell]
+            local col = (mod (cell - 1) across) as integer
+            local row = (cell - 1) / across
+            for i = 1 to list.count - 1 while complete do
+            (
+                local a = list[i]
+                looked += list.count - i
+                if looked > 4000000 do complete = false
+                for j = i + 1 to list.count while complete do
+                (
+                    local b = list[j]
+                    local ix = if x0[a] > x0[b] then x0[a] else x0[b]
+                    local jx = if x1[a] < x1[b] then x1[a] else x1[b]
+                    if jx - ix > tiny do
+                    (
+                        local iy = if y0[a] > y0[b] then y0[a] else y0[b]
+                        local jy = if y1[a] < y1[b] then y1[a] else y1[b]
+                        -- Each pair is handled once, in the square holding the
+                        -- lower left corner of the shared box.
+                        if jy - iy > tiny and ((ix - left) / unit) as integer == col and ((iy - low) / unit) as integer == row and not (bad[a] and bad[b]) do
+                        (
+                            local joined = false
+                            for t in faces[a][2] while not joined do if (findItem faces[b][2] t) > 0 do joined = true
+                            if not joined do
+                            (
+                                if rings[a] == undefined do rings[a] = for t in faces[a][2] collect positions[t]
+                                if rings[b] == undefined do rings[b] = for t in faces[b][2] collect positions[t]
+                                if UnfoldUV_V59_RingsOverlap rings[a] rings[b] do
+                                (
+                                    bad[a] = true
+                                    bad[b] = true
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    #(bad, complete)
+)
+
+-- #(flipped, overlapping, stretched, tiny, worst stretch, number of pieces,
+--   overlap check complete, pieces, stretch measured)
+-- A piece is #(UV area, surface area, low corner, high corner).
+fn UnfoldUV_V59_Measure faces positions pts textureSize overlaps:true limit:2.0 =
+(
+    local grouped = UnfoldUV_V59_Pieces faces
+    local pieceOf = grouped[1]
+    local count = grouped[2]
+    local uvArea = for i = 1 to count collect 0.0
+    local netArea = for i = 1 to count collect 0.0
+    local realArea = for i = 1 to count collect 0.0
+    local lowAt = for i = 1 to count collect [1e30, 1e30, 0.0]
+    local highAt = for i = 1 to count collect [-1e30, -1e30, 0.0]
+    local signed = #()
+    local real = #()
+    for f = 1 to faces.count where pieceOf[f] > 0 do
+    (
+        local ts = faces[f][2]
+        local gs = faces[f][1]
+        local p = pieceOf[f]
+        local o = positions[ts[1]]
+        local s = 0.0
+        for k = 2 to ts.count - 1 do
+        (
+            local a = positions[ts[k]]
+            local b = positions[ts[k + 1]]
+            s += 0.5 * ((a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y))
+        )
+        signed[f] = s
+        uvArea[p] += abs s
+        netArea[p] += s
+        for t in ts do
+        (
+            local q = positions[t]
+            local l = lowAt[p]
+            local h = highAt[p]
+            lowAt[p] = [amin l.x q.x, amin l.y q.y, 0.0]
+            highAt[p] = [amax h.x q.x, amax h.y q.y, 0.0]
+        )
+        if pts != undefined do
+        (
+            local c = pts[gs[1]]
+            local sum = [0.0, 0.0, 0.0]
+            for k = 2 to gs.count - 1 do sum += cross (pts[gs[k]] - c) (pts[gs[k + 1]] - c)
+            real[f] = 0.5 * (length sum)
+            realArea[p] += real[f]
+        )
+    )
+
+    local flipped = #{}
+    local stretched = #{}
+    local small = #{}
+    local worst = 1.0
+    for f = 1 to faces.count where pieceOf[f] > 0 do
+    (
+        local p = pieceOf[f]
+        local size = highAt[p] - lowAt[p]
+        if (amax size.x size.y) * textureSize < 4.0 and (pts == undefined or realArea[p] > 0.0) do small[f] = true
+        if netArea[p] < 0.0 then flipped[f] = true
+        else if signed[f] < 0.0 then
+        (
+            local fair = if pts != undefined and realArea[p] > 0.0 then real[f] * uvArea[p] / realArea[p] else 0.0
+            if -signed[f] > 0.001 * fair and -signed[f] > 1e-6 * uvArea[p] do flipped[f] = true
+        )
+
+        if pts != undefined and real[f] > 1e-9 * realArea[p] do
+        (
+            local gs = faces[f][1]
+            local ts = faces[f][2]
+            local base = pts[gs[1]]
+            local o = positions[ts[1]]
+            local facing = [0.0, 0.0, 0.0]
+            for k = 2 to gs.count - 1 do facing += cross (pts[gs[k]] - base) (pts[gs[k + 1]] - base)
+            local scaleNow = sqrt ((amax uvArea[p] 1e-30) / realArea[p])
+            -- Both triangles of a quad; a larger flat polygon has one mapping,
+            -- so its largest triangle is enough.
+            local first = 2
+            local last = gs.count - 1
+            if gs.count > 4 do
+            (
+                local most = -1.0
+                for k = 2 to gs.count - 1 do
+                (
+                    local x = length (cross (pts[gs[k]] - base) (pts[gs[k + 1]] - base))
+                    if x > most do
+                    (
+                        most = x
+                        first = k
+                    )
+                )
+                last = first
+            )
+            for k = first to last do
+            (
+                local e = pts[gs[k]] - base
+                local d = pts[gs[k + 1]] - base
+                local l = length e
+                local up = cross e d
+                local y = if l > 0.0 then (length up) / l else 0.0
+                if l > 0.0 and y > 0.0005 * l and l > 0.0005 * y do
+                (
+                    if (dot up facing) < 0.0 do y = -y
+                    local x = (dot d e) / l
+                    local ua = (positions[ts[k]] - o) / l
+                    local ub = ((positions[ts[k + 1]] - o) - ua * x) / y
+                    local aa = ua.x * ua.x + ua.y * ua.y
+                    local bb = ub.x * ub.x + ub.y * ub.y
+                    local ab = ua.x * ub.x + ua.y * ub.y
+                    local root = sqrt ((aa - bb) * (aa - bb) + 4.0 * ab * ab)
+                    local most = sqrt (0.5 * (aa + bb + root))
+                    local least = sqrt (amax 0.0 (0.5 * (aa + bb - root)))
+                    local value = most / scaleNow
+                    local other = if least > scaleNow * 0.001 then scaleNow / least else 999.0
+                    if other > value do value = other
+                    -- Pulled further one way than the other, whatever its size.
+                    other = if least > most * 0.001 then most / least else 999.0
+                    if other > value do value = other
+                    if value > 999.0 do value = 999.0
+                    if value > worst do worst = value
+                    if value > limit do stretched[f] = true
+                )
+            )
+        )
+    )
+    local crossing = if overlaps then UnfoldUV_V59_Overlaps faces positions else #(#{}, true)
+    #(flipped, crossing[1], stretched, small, worst, count, crossing[2],
+      (for i = 1 to count collect #(uvArea[i], realArea[i], lowAt[i], highAt[i])), (pts != undefined))
+)
+
+fn UnfoldUV_V59_TextureSize =
+(
+    local size = 2048
+    try(size = amax rol_UnfoldUV_Density.spn_textureWidth.value rol_UnfoldUV_Density.spn_textureHeight.value)
+    catch
+    (
+        try
+        (
+            local w = (getINISetting ((getDir #plugcfg) + "\\UnfoldUV.ini") "PixelDensity" "Width") as integer
+            local h = (getINISetting ((getDir #plugcfg) + "\\UnfoldUV.ini") "PixelDensity" "Height") as integer
+            if w != undefined and h != undefined do size = amax w h
+        )
+        catch(size = 2048)
+    )
+    if size == undefined or size < 16 do size = 2048
+    size
+)
+
+-- Select one kind of problem (1 flipped, 2 overlapping, 3 stretched, 4 tiny, 5 all).
+fn UnfoldUV_V59_SelectProblem which =
+(
+    local ok = false
+    local last = UnfoldUV_V59_Last
+    if last != undefined and isValidNode last[1] do
+    (
+        try
+        (
+            if selection.count != 1 or selection[1] != last[1] do select last[1]
+            local current = undefined
+            try(current = modPanel.getCurrentObject())catch(current = undefined)
+            if current == undefined or (current != last[2] and classOf current != Unwrap_UVW) do
+            (
+                try(setCommandPanelTaskMode #modify)catch()
+                try(modPanel.setCurrentObject last[2])catch()
+            )
+            local uvMod = last[2]
+            if uvMod.numberPolygons() == last[4] do
+            (
+                local r = last[3]
+                local faces = if which == 5 then r[1] + r[2] + r[3] + r[4] else copy r[which]
+                uvMod.setTVSubObjectMode 3
+                try(uvMod.setTVElementMode false)catch()
+                uvMod.selectFaces faces
+                try(uvMod.fitselected())catch()
+                try(uvMod.invalidateView())catch()
+                try(redrawViews())catch()
+                ok = true
+            )
+        )
+        catch(ok = false)
+    )
+    ok
+)
+
 fn RotateUV_Open =
 (
     global rol_RotateUV
     global rol_UnfoldUV_Stitch
     global rol_UnfoldUV_Density
+    global rol_UnfoldUV_Check
+    global rol_UnfoldUV_Report
     try(destroyDialog rol_UnfoldUV_Stitch)catch()
     try(destroyDialog rol_UnfoldUV_Density)catch()
+    try(destroyDialog rol_UnfoldUV_Check)catch()
+    try(destroyDialog rol_UnfoldUV_Report)catch()
 
     -- Do not display this tool while 3ds Max loads its startup scripts.
     if ((getMaxscriptStartupState #stdScriptsLoading) or (getMaxscriptStartupState #startupScriptsLoading)) do return false
@@ -861,7 +1455,7 @@ fn RotateUV_Open =
     try(if rol_RotateUV != undefined and rol_RotateUV.dialogBar do cui.UnRegisterDialogBar rol_RotateUV)catch()
     try(destroyDialog rol_RotateUV)catch()
 
-    rollout rol_RotateUV "Unfold UV"
+    rollout rol_RotateUV "Unfold UV 5.9.3"
     (
         local uv = undefined
         local capturedNode = undefined
@@ -897,76 +1491,86 @@ fn RotateUV_Open =
         local seamShownPending = false
         local seamHasCustom = false
         local v58ActiveProjection = 0
+        -- V5.9: while Auto UV runs, reasons are collected instead of shown.
+        local autoRunning = false
+        local quietMode = false
+        local quietReason = ""
+        local settingsSaved = ""
+        local settingsSeen = ""
 
         ----------------------------------------------------------------------
         -- UI - Vertical Micro Compact 2-Column Strip (layout only)
         ----------------------------------------------------------------------
-        groupBox grp_mode "Mode" pos:[0,0] width:115 height:52
-        radioButtons rb_workMode "" labels:#("Auto", "Manual") default:1 columns:2 pos:[1,13] width:84
-        checkButton chk_capture "Capture" pos:[20,32] width:72 height:16 highlightColor:(color 55 150 70) tooltip:"Capture"
-        button btn_help "?" pos:[92,738] width:20 height:16 tooltip:"Help"
+        groupBox grp_auto "Auto" pos:[0,0] width:115 height:45
+        button btn_autoUV "Auto UV" pos:[5,15] width:51 height:24 tooltip:"Auto UV"
+        button btn_uvCheck "Check" pos:[59,15] width:51 height:24 tooltip:"UV Check"
 
-        groupBox grp_presets "Rotation" pos:[0,52] width:115 height:104
-        button btn_m90 "-90" pos:[26,69] width:30 height:24 tooltip:"Rotate -90"
-        button btn_p90 "+90" pos:[60,69] width:30 height:24 tooltip:"Rotate +90"
-        button btn_m45 "-45" pos:[26,97] width:30 height:24 tooltip:"Rotate -45"
-        button btn_p45 "+45" pos:[60,97] width:30 height:24 tooltip:"Rotate +45"
-        button btn_customAngle "ANG" pos:[26,125] width:30 height:24 tooltip:"Custom Angle"
-        spinner spn_customAngle "" pos:[40,128] width:57 fieldWidth:30 range:[-360.0,360.0,15.0] type:#float scale:1.0 tooltip:"Custom Angle"
+        groupBox grp_mode "Mode" pos:[0,45] width:115 height:52
+        radioButtons rb_workMode "" labels:#("Auto", "Manual") default:1 columns:2 pos:[1,58] width:84
+        checkButton chk_capture "Capture" pos:[20,77] width:72 height:16 highlightColor:(color 55 150 70) tooltip:"Capture"
+        button btn_help "?" pos:[92,783] width:20 height:16 tooltip:"Help"
 
-        groupBox grp_align "Align-Orient" pos:[0,158] width:115 height:98
-        button btn_alignHoriz "" pos:[26,175] width:30 height:24 tooltip:"H-Orient"
-        button btn_alignVert "" pos:[60,175] width:30 height:24 tooltip:"V-Orient"
-        button btn_alignBottom "B" pos:[26,203] width:30 height:24 tooltip:"Bottom Align"
-        button btn_alignTop "T" pos:[60,203] width:30 height:24 tooltip:"Top Align"
-        button btn_alignLeft "L" pos:[26,231] width:30 height:21 tooltip:"Left Align"
-        button btn_alignRight "R" pos:[60,231] width:30 height:21 tooltip:"Right Align"
+        groupBox grp_presets "Rotation" pos:[0,97] width:115 height:104
+        button btn_m90 "-90" pos:[26,114] width:30 height:24 tooltip:"Rotate -90"
+        button btn_p90 "+90" pos:[60,114] width:30 height:24 tooltip:"Rotate +90"
+        button btn_m45 "-45" pos:[26,142] width:30 height:24 tooltip:"Rotate -45"
+        button btn_p45 "+45" pos:[60,142] width:30 height:24 tooltip:"Rotate +45"
+        button btn_customAngle "ANG" pos:[26,170] width:30 height:24 tooltip:"Custom Angle"
+        spinner spn_customAngle "" pos:[40,173] width:57 fieldWidth:30 range:[-360.0,360.0,15.0] type:#float scale:1.0 tooltip:"Custom Angle"
 
-        groupBox grp_arrange "Arrange" pos:[0,258] width:115 height:98
-        button btn_arrangeHoriz "" pos:[26,275] width:30 height:24 tooltip:"H-Row"
-        button btn_arrangeVert "" pos:[60,275] width:30 height:24 tooltip:"V-Column"
-        button btn_compactH "" pos:[26,303] width:30 height:24 tooltip:"Compact Block-H"
-        button btn_compactV "" pos:[60,303] width:30 height:24 tooltip:"Pack Together"
-        button btn_rescaleNow "" pos:[26,331] width:30 height:21 tooltip:"Rescale"
-        button btn_pixelDensity "PX" pos:[60,331] width:30 height:21 tooltip:"Pixel Density"
+        groupBox grp_align "Align-Orient" pos:[0,203] width:115 height:98
+        button btn_alignHoriz "" pos:[26,220] width:30 height:24 tooltip:"H-Orient"
+        button btn_alignVert "" pos:[60,220] width:30 height:24 tooltip:"V-Orient"
+        button btn_alignBottom "B" pos:[26,248] width:30 height:24 tooltip:"Bottom Align"
+        button btn_alignTop "T" pos:[60,248] width:30 height:24 tooltip:"Top Align"
+        button btn_alignLeft "L" pos:[26,276] width:30 height:21 tooltip:"Left Align"
+        button btn_alignRight "R" pos:[60,276] width:30 height:21 tooltip:"Right Align"
 
-        groupBox grp_options "Options" pos:[0,358] width:115 height:72
-        checkbox cb_arrRotate "" pos:[10,375] width:14 height:14 checked:true tooltip:"Rotate"
-        dotNetControl lbl_optRotate "System.Windows.Forms.Label" pos:[24,373] width:31 height:15
-        checkbox cb_arrRescale "" pos:[57,375] width:14 height:14 checked:false tooltip:"Rescale"
-        dotNetControl lbl_optRescale "System.Windows.Forms.Label" pos:[71,373] width:35 height:15
-        checkbox cb_fillGaps "" pos:[10,394] width:14 height:14 checked:true tooltip:"Fill Gaps"
-        dotNetControl lbl_optFillGaps "System.Windows.Forms.Label" pos:[24,392] width:46 height:15
-        spinner spn_spacing "Space:" pos:[-10,411] width:94 fieldWidth:30 range:[0.0,100.0,0.01] type:#float scale:0.001 tooltip:"Space"
+        groupBox grp_arrange "Arrange" pos:[0,303] width:115 height:98
+        button btn_arrangeHoriz "" pos:[26,320] width:30 height:24 tooltip:"H-Row"
+        button btn_arrangeVert "" pos:[60,320] width:30 height:24 tooltip:"V-Column"
+        button btn_compactH "" pos:[26,348] width:30 height:24 tooltip:"Compact Block-H"
+        button btn_compactV "" pos:[60,348] width:30 height:24 tooltip:"Pack Together"
+        button btn_rescaleNow "" pos:[26,376] width:30 height:21 tooltip:"Rescale"
+        button btn_pixelDensity "PX" pos:[60,376] width:30 height:21 tooltip:"Pixel Density"
 
-        groupBox grp_unfold "Seam-Unfold" pos:[0,432] width:115 height:126
-        button btn_seamAnalyze "" pos:[26,449] width:30 height:24 tooltip:"Analyse Auto Seam"
-        button btn_seamPreview "" pos:[60,449] width:30 height:24 tooltip:"Preview Auto Seam"
-        button btn_seamApply "" pos:[26,477] width:30 height:24 tooltip:"Create Auto Seam"
-        button btn_unfold "" pos:[60,477] width:30 height:24 tooltip:"Unfold Seam"
-        button btn_optimize "" pos:[26,505] width:30 height:24 tooltip:"Island Relaxation"
-        button btn_straightenUV "" pos:[60,505] width:30 height:24 tooltip:"Straighten UV"
-        button btn_straightenShell "" pos:[26,533] width:30 height:21 tooltip:"Straighten Shell"
-        button btn_stitchTools "S" pos:[60,533] width:30 height:21 tooltip:"Stitch Tools"
+        groupBox grp_options "Options" pos:[0,403] width:115 height:72
+        checkbox cb_arrRotate "" pos:[10,420] width:14 height:14 checked:true tooltip:"Rotate"
+        dotNetControl lbl_optRotate "System.Windows.Forms.Label" pos:[24,418] width:31 height:15
+        checkbox cb_arrRescale "" pos:[57,420] width:14 height:14 checked:false tooltip:"Rescale"
+        dotNetControl lbl_optRescale "System.Windows.Forms.Label" pos:[71,418] width:35 height:15
+        checkbox cb_fillGaps "" pos:[10,439] width:14 height:14 checked:true tooltip:"Fill Gaps"
+        dotNetControl lbl_optFillGaps "System.Windows.Forms.Label" pos:[24,437] width:46 height:15
+        spinner spn_spacing "Space:" pos:[-10,456] width:94 fieldWidth:30 range:[0.0,100.0,0.01] type:#float scale:0.001 tooltip:"Space"
+
+        groupBox grp_unfold "Seam-Unfold" pos:[0,477] width:115 height:126
+        button btn_seamAnalyze "" pos:[26,494] width:30 height:24 tooltip:"Analyse Auto Seam"
+        button btn_seamPreview "" pos:[60,494] width:30 height:24 tooltip:"Preview Auto Seam"
+        button btn_seamApply "" pos:[26,522] width:30 height:24 tooltip:"Create Auto Seam"
+        button btn_unfold "" pos:[60,522] width:30 height:24 tooltip:"Unfold Seam"
+        button btn_optimize "" pos:[26,550] width:30 height:24 tooltip:"Island Relaxation"
+        button btn_straightenUV "" pos:[60,550] width:30 height:24 tooltip:"Straighten UV"
+        button btn_straightenShell "" pos:[26,578] width:30 height:21 tooltip:"Straighten Shell"
+        button btn_stitchTools "S" pos:[60,578] width:30 height:21 tooltip:"Stitch Tools"
 
 
         -- V5.8 - native Unwrap UVW projection modes (gold check-buttons).
-        groupBox grp_uvProjection "UV Projection" pos:[0,560] width:115 height:79
-        checkButton btn_projPlanar "PL" pos:[26,577] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Planar Projection"
-        checkButton btn_projCylinder "CY" pos:[60,577] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Cylindrical Projection"
-        checkButton btn_projSphere "SP" pos:[26,605] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Spherical Projection"
-        checkButton btn_projBox "BX" pos:[60,605] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Box Projection"
+        groupBox grp_uvProjection "UV Projection" pos:[0,605] width:115 height:79
+        checkButton btn_projPlanar "PL" pos:[26,622] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Planar Projection"
+        checkButton btn_projCylinder "CY" pos:[60,622] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Cylindrical Projection"
+        checkButton btn_projSphere "SP" pos:[26,650] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Spherical Projection"
+        checkButton btn_projBox "BX" pos:[60,650] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Box Projection"
 
         -- V5.8 - three native UV sub-object modes and native UV Element option.
-        groupBox grp_uvSelection "Selection" pos:[0,641] width:115 height:79
-        checkButton btn_selVertex "V" pos:[26,658] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Vertex"
-        checkButton btn_selEdge "E" pos:[60,658] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Edge"
-        checkButton btn_selFace "F" pos:[26,686] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Face"
-        checkButton btn_selElement "EL" pos:[60,686] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Element"
+        groupBox grp_uvSelection "Selection" pos:[0,686] width:115 height:79
+        checkButton btn_selVertex "V" pos:[26,703] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Vertex"
+        checkButton btn_selEdge "E" pos:[60,703] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Edge"
+        checkButton btn_selFace "F" pos:[26,731] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Face"
+        checkButton btn_selElement "EL" pos:[60,731] width:30 height:24 highlightColor:(color 255 189 25) tooltip:"Element"
         timer tmr_selectionSync "" interval:250 active:true
 
-        dotNetControl lbl_status "System.Windows.Forms.Label" pos:[6,726] width:82 height:14
-        dotNetControl lbl_credit "System.Windows.Forms.Label" pos:[6,740] width:82 height:13
+        dotNetControl lbl_status "System.Windows.Forms.Label" pos:[6,771] width:82 height:14
+        dotNetControl lbl_credit "System.Windows.Forms.Label" pos:[6,785] width:82 height:13
 
         ----------------------------------------------------------------------
         -- Helpers
@@ -1120,6 +1724,12 @@ fn RotateUV_Open =
             lbl_status.text = txt
         )
 
+        fn tellUser txt title:"Unfold UV" =
+        (
+            if quietMode then quietReason = txt
+            else messageBox txt title:title
+        )
+
         fn clearCapture updateButton:true =
         (
             capturedNode = undefined
@@ -1170,7 +1780,7 @@ fn RotateUV_Open =
             if uv == undefined then
             (
                 setStatus "No Unwrap UVW modifier found."
-                messageBox "Select one object with an Unwrap UVW modifier, then try again." title:"Unfold UV"
+                tellUser "Select one object with an Unwrap UVW modifier, then try again." title:"Unfold UV"
                 false
             )
             else
@@ -3716,7 +4326,7 @@ fn RotateUV_Open =
                                 if oldElementMode != undefined do try(uv.setTVElementMode oldElementMode)catch()
                                 if selectionData != undefined do restoreUVSelection selectionData
                                 result = false
-                                messageBox ((if optimizeOnly then "Island Relaxation failed.
+                                tellUser ((if optimizeOnly then "Island Relaxation failed.
 
 " else "Unfold failed.
 
@@ -3901,17 +4511,25 @@ fn RotateUV_Open =
                             allGood = false
                             failure = "Unwrap gave no usable vertex for polygon " + (f as string) + ", corner " + (k as string) + " (index " + (g as string) + ", mesh has " + (nv as string) + " vertices).\n\n" + refreshHint
                         )
-                        else if (findItem vs g) > 0 then
-                        (
-                            allGood = false
-                            failure = "An Unwrap polygon contains repeated geometry vertices."
-                        )
-                        else append vs g
+                        -- Primitives have collapsed polygons at their poles: two
+                        -- neighbouring corners on one vertex. Keep that vertex once.
+                        else if vs.count == 0 or vs[vs.count] != g do append vs g
                     )
+                    if vs.count > 1 do if vs[1] == vs[vs.count] do deleteItem vs vs.count
                     if allGood do
                     (
+                        local distinct = #{}
+                        for g in vs do distinct[g] = true
+                        if vs.count >= 3 and distinct.numberSet != vs.count do
+                        (
+                            allGood = false
+                            failure = "Polygon " + (f as string) + " touches itself (the same vertex twice). Repair it or convert the object to Editable Poly, then try again."
+                        )
+                    )
+                    if allGood and vs.count >= 3 do
+                    (
                         append polygonLoops vs
-                        fanTris += n - 2
+                        fanTris += vs.count - 2
                         for g in vs do
                         (
                             usedGeom[g] = true
@@ -3938,10 +4556,16 @@ fn RotateUV_Open =
             -- boundary against the evaluated mesh's actual triangle edges.
             -- The Max triangulation may choose different diagonals, so we do
             -- not require those diagonals to match the polygon fans.
-            if fanTris != nf then
+            local realTris = 0
+            for f = 1 to nf do
+            (
+                local tri = getFace m f
+                if tri.x != tri.y and tri.y != tri.z and tri.z != tri.x do realTris += 1
+            )
+            if fanTris != realTris then
             (
                 try(delete m)catch()
-                return #(false, "Unwrap has " + (fanTris as string) + " triangles but the mesh has " + (nf as string) + ".\n\n" + refreshHint, nv, nf)
+                return #(false, "Unwrap has " + (fanTris as string) + " triangles but the mesh has " + (realTris as string) + ".\n\n" + refreshHint, nv, nf)
             )
             local snapshotEdges = #()
             local usedMesh = #{}
@@ -4487,7 +5111,7 @@ fn RotateUV_Open =
                     local worker = nativeAutoSeamFindWorker()
                     if worker == undefined then
                     (
-                        messageBox (
+                        tellUser (
                             "RotateUV_AutoSeam.exe was not found.\n\n" +
                             "Build V4.0.4 and place RotateUV_AutoSeam.exe beside this .ms/.mse file or in Scripts/UnfoldUV."
                         ) title:"Unfold UV - Auto Seam"
@@ -4510,7 +5134,7 @@ fn RotateUV_Open =
                         local exp = nativeAutoSeamExportOBJ inPath
                         if not exp[1] then
                         (
-                            messageBox ("Auto Seam export failed.\n\n" + exp[2]) title:"Unfold UV - Auto Seam"
+                            tellUser ("Auto Seam export failed.\n\n" + exp[2]) title:"Unfold UV - Auto Seam"
                             setStatus "AUTO SEAM: export failed."
                         )
                         else
@@ -4526,7 +5150,7 @@ fn RotateUV_Open =
                             (
                                 local detail = "Worker exit code: " + exitCode as string
                                 if doesFileExist logPath do detail += "\n\nLog: " + logPath
-                                messageBox ("Native Auto Seam failed.\n\n" + detail) title:"Unfold UV - Auto Seam"
+                                tellUser ("Native Auto Seam failed.\n\n" + detail) title:"Unfold UV - Auto Seam"
                                 setStatus "AUTO SEAM: worker failed."
                             )
                             else
@@ -4561,12 +5185,12 @@ fn RotateUV_Open =
                                                        "Check modifier-stack topology / vertex numbering. Your previous seams were not replaced."
                                         seamSuggestedUVEdges = #{}
                                         setStatus "AUTO SEAM: mapping incomplete; no seams applied."
-                                        messageBox detail title:"Unfold UV - Consolidated Mapping Check"
+                                        tellUser detail title:"Unfold UV - Consolidated Mapping Check"
                                     )
                                 )
                                 else
                                 (
-                                    messageBox ("Auto Seam result could not be read.\n\n" + parsed[2]) title:"Unfold UV - Auto Seam"
+                                    tellUser ("Auto Seam result could not be read.\n\n" + parsed[2]) title:"Unfold UV - Auto Seam"
                                     setStatus "AUTO SEAM: result parse failed."
                                 )
                             )
@@ -4835,7 +5459,7 @@ fn RotateUV_Open =
                 else
                 (
                     setStatus "Create Auto Seam failed."
-                    messageBox "Unfold UV could not create the seams. The UV mapping was NOT reset. Undo is available for this operation." title:"Unfold UV - Auto Seam"
+                    tellUser "Unfold UV could not create the seams. The UV mapping was NOT reset. Undo is available for this operation." title:"Unfold UV - Auto Seam"
                 )
                 ok
             )
@@ -5662,6 +6286,774 @@ fn RotateUV_Open =
             )
         )
 
+        ----------------------------------------------------------------------
+        -- V5.9 UV Check and Auto UV
+        ----------------------------------------------------------------------
+        fn showCheckWindow headline =
+        (
+            local isOpen = false
+            try(isOpen = rol_UnfoldUV_Check.open)catch()
+            if not isOpen do
+            (
+                local sidePos = undefined
+                try(sidePos = (getDialogPos rol_RotateUV) + [125, 0])catch()
+                if sidePos == undefined then
+                    createDialog rol_UnfoldUV_Check 236 214 style:#(#style_titlebar, #style_sysmenu, #style_toolwindow) parent:(windows.getMAXHWND()) lockWidth:true lockHeight:true
+                else
+                    createDialog rol_UnfoldUV_Check 236 214 pos:sidePos style:#(#style_titlebar, #style_sysmenu, #style_toolwindow) parent:(windows.getMAXHWND()) lockWidth:true lockHeight:true
+            )
+            try(rol_UnfoldUV_Check.showResult headline)catch(format "[Unfold UV] UV CHECK window: %\n" (getCurrentException()))
+        )
+
+        fn measureActiveUVs overlaps:true =
+        (
+            local node = activeUnwrapNode()
+            local faces = UnfoldUV_V59_ReadFaces uv
+            local positions = UnfoldUV_V59_ReadPositions uv faces
+            local pts = if node == undefined then undefined else UnfoldUV_V59_ReadPoints node faces
+            local measured = UnfoldUV_V59_Measure faces positions pts (UnfoldUV_V59_TextureSize()) overlaps:overlaps
+            #(measured, faces, positions)
+        )
+
+        fn runUVCheck headline:"" =
+        (
+            if isBusy or autoRunning then false
+            else
+            (
+                isBusy = true
+                uv = resolveUnwrap()
+                local result = false
+                if ensureUnwrapReady() do
+                (
+                    setStatus "UV Check..."
+                    try
+                    (
+                        local t0 = timeStamp()
+                        local info = measureActiveUVs()
+                        UnfoldUV_V59_Last = #(activeUnwrapNode(), uv, info[1], info[2].count)
+                        result = true
+                        format "[Unfold UV] UV CHECK: % polygons, % pieces, % s\n" info[2].count info[1][6] ((timeStamp() - t0) / 1000.0)
+                    )
+                    catch
+                    (
+                        format "[Unfold UV] UV CHECK error: %\n" (getCurrentException())
+                        setStatus "UV Check failed."
+                        messageBox "The UVs could not be read. Select one object with an Unwrap UVW modifier and try again." title:"Unfold UV - UV Check"
+                    )
+                )
+                isBusy = false
+                if result do
+                (
+                    -- Select what was found straight away; the window can narrow it down.
+                    local r = UnfoldUV_V59_Last[3]
+                    if not (r[1] + r[2] + r[3] + r[4]).isEmpty do UnfoldUV_V59_SelectProblem 5
+                    showCheckWindow headline
+                    setStatus "UV Check done."
+                )
+                result
+            )
+        )
+
+        fn autoFindUnwrap node =
+        (
+            local found = 0
+            for i = 1 to node.modifiers.count while found == 0 do if classOf node.modifiers[i] == Unwrap_UVW do found = i
+            found
+        )
+
+        -- Give the object an Unwrap to work in. A flat base map underneath means
+        -- it starts in one piece, so the only cuts are the planned seams.
+        -- Returns "" or the reason it could not be done.
+        -- Modifiers this tool put there itself.
+        fn autoRemoveOwn node =
+        (
+            while node.modifiers.count > 0 and (node.modifiers[1].name == "Auto UV Base" or node.modifiers[1].name == "Auto UV Poly") do deleteModifier node 1
+        )
+
+        -- Collapsed triangles, as at the poles of some primitives.
+        fn autoHasCollapsed node =
+        (
+            local found = false
+            local m = undefined
+            try
+            (
+                m = snapshotAsMesh node
+                for f = 1 to getNumFaces m while not found do
+                (
+                    local tri = getFace m f
+                    if tri.x == tri.y or tri.y == tri.z or tri.z == tri.x do found = true
+                )
+            )
+            catch(found = false)
+            if m != undefined do try(delete m)catch()
+            found
+        )
+
+        fn autoPrepare node startAgain asPoly:false =
+        (
+            local reason = ""
+            local index = autoFindUnwrap node
+            local channel = 1
+            undo "Auto UV" on
+            (
+                if startAgain and index > 1 then reason = "other modifiers sit above Unwrap UVW, so its old cuts were left alone"
+                else
+                (
+                    if startAgain and index == 1 do
+                    (
+                        try(channel = node.modifiers[1].getMapChannel())catch(channel = 1)
+                        deleteModifier node 1
+                        autoRemoveOwn node
+                        index = 0
+                    )
+                    if index == 0 do
+                    (
+                        -- With a polygon or edge level still active, new modifiers
+                        -- would only affect the selected part of the mesh.
+                        if selection.count == 1 and selection[1] == node do try(if subObjectLevel != undefined and subObjectLevel > 0 do subObjectLevel = 0)catch()
+                        -- The same conversion as "Convert to Editable Poly", but as
+                        -- a modifier, so the primitive keeps its settings.
+                        if asPoly or (autoHasCollapsed node) do
+                        (
+                            local toPoly = Turn_to_Poly()
+                            toPoly.name = "Auto UV Poly"
+                            addModifier node toPoly
+                        )
+                        local flatMap = Uvwmap()
+                        flatMap.maptype = 0
+                        flatMap.mapChannel = channel
+                        flatMap.name = "Auto UV Base"
+                        addModifier node flatMap
+                        local fresh = Unwrap_UVW()
+                        addModifier node fresh
+                        if channel != 1 do try(fresh.setMapChannel channel)catch()
+                    )
+                )
+            )
+            reason
+        )
+
+        -- Make this object's Unwrap the active one. Returns "" or what went wrong.
+        -- The Modify panel can report its current modifier late, so its answer is
+        -- only used to avoid opening an Unwrap twice (that closes the UV Editor).
+        -- The real test is whether the Unwrap shows its polygons.
+        fn autoActivate node =
+        (
+            if selection.count != 1 or selection[1] != node do select node
+            local index = autoFindUnwrap node
+            if selection.count != 1 then "other objects get selected with it (closed group?)"
+            else if index == 0 then "the Unwrap UVW could not be added"
+            else
+            (
+                local wanted = node.modifiers[index]
+                local current = undefined
+                try(current = modPanel.getCurrentObject())catch(current = undefined)
+                local unwraps = 0
+                for m in node.modifiers do if classOf m == Unwrap_UVW do unwraps += 1
+                local opened = (current != undefined and (current == wanted or (unwraps == 1 and classOf current == Unwrap_UVW)))
+                local polys = 0
+                for attempt = 1 to 3 while polys < 1 do
+                (
+                    if not opened or attempt > 1 do
+                    (
+                        try(setCommandPanelTaskMode #modify)catch()
+                        try(modPanel.setCurrentObject wanted)catch()
+                    )
+                    try(polys = wanted.numberPolygons())catch(polys = 0)
+                    -- A new Unwrap can stay empty until Max has redrawn once.
+                    if polys < 1 do
+                    (
+                        try(redrawViews())catch()
+                        try(windows.processPostedMessages())catch()
+                        try(polys = wanted.numberPolygons())catch(polys = 0)
+                    )
+                )
+                uv = wanted
+                -- Some Unwrap commands do nothing while the UV Editor is closed,
+                -- so work the way an artist does: with it open.
+                if polys > 0 do
+                (
+                    try(wanted.edit())catch()
+                    try(windows.processPostedMessages())catch()
+                )
+                if polys > 0 then ""
+                else
+                (
+                    format "[Unfold UV] AUTO UV: Unwrap of % shows no polygons. Panel reports %, mode %\n" node.name (try((modPanel.getCurrentObject()) as string)catch("nothing")) (try((getCommandPanelTaskMode()) as string)catch("?"))
+                    "its Unwrap UVW opened but shows no polygons"
+                )
+            )
+        )
+
+        -- How many cuts in the UVs are not in the plan, and how many of the plan
+        -- are not cut yet.
+        fn autoCompareCuts =
+        (
+            local cuts = nativeAutoSeamUniquePairs (UnfoldUV_V59_CutEdges (UnfoldUV_V59_ReadFaces uv))
+            local plan = if seamSuggestedGeomPairs == undefined then #() else seamSuggestedGeomPairs
+            local extra = 0
+            local missing = 0
+            for c in cuts do if not (nativeAutoSeamSortedHasPair plan c[1] c[2]) do extra += 1
+            for c in plan do if not (nativeAutoSeamSortedHasPair cuts c[1] c[2]) do missing += 1
+            #(extra, missing)
+        )
+
+        -- Analyse. Returns "" or a reason. No seams at all is a valid answer: a
+        -- flat or open sheet needs none.
+        fn autoAnalyse =
+        (
+            quietReason = ""
+            seamSuggestedGeomPairs = undefined
+            local done = runNativeAutoSeam()
+            if done then ""
+            else if seamSuggestedGeomPairs != undefined and seamSuggestedGeomPairs.count == 0 then ""
+            else if quietReason != "" then quietReason
+            else "Auto Seam did not finish"
+        )
+
+        -- Create, with a second and third way in when Max ignores the first.
+        fn autoCreate =
+        (
+            local worked = false
+            for attempt = 1 to 3 while not worked do
+            (
+                if attempt > 1 do
+                (
+                    try(setCommandPanelTaskMode #modify)catch()
+                    -- Step out of the Unwrap and back in, so Max really reopens it.
+                    if attempt == 2 do
+                    (
+                        local again = uv
+                        try(modPanel.setCurrentObject (activeUnwrapNode()).baseObject)catch()
+                        try(windows.processPostedMessages())catch()
+                        try(modPanel.setCurrentObject again)catch()
+                    )
+                    if attempt == 3 do try(subObjectLevel = 2)catch()
+                    try(uv.edit())catch()
+                    try(redrawViews())catch()
+                    try(windows.processPostedMessages())catch()
+                )
+                quietReason = ""
+                worked = seamApply()
+                if not worked do
+                (
+                    -- Same steps once more, in the open, to see which one is ignored.
+                    local mode = 0
+                    local picked = -1
+                    local seams = -1
+                    local trouble = ""
+                    try
+                    (
+                        uv.setTVSubObjectMode 2
+                        uv.selectEdges seamSuggestedUVEdges
+                        mode = uv.getTVSubObjectMode()
+                        picked = (uv.getSelectedEdges()).numberSet
+                        uv.peltEdgeSelToSeam true
+                        seams = (uv.getPeltSelectedSeams()).numberSet
+                    )
+                    catch(trouble = getCurrentException())
+                    local panel = "nothing"
+                    try(panel = (classOf (modPanel.getCurrentObject())) as string)catch()
+                    format "[Unfold UV] AUTO UV Create try %: planned %, edge mode %, edges selected %, seams made %, panel shows %, level %, base % %\n" attempt seamSuggestedUVEdges.numberSet mode picked seams panel (try(subObjectLevel as string)catch("?")) (try((classOf (activeUnwrapNode()).baseObject) as string)catch("?")) trouble
+                    quietReason = "Create made no seams (planned " + (seamSuggestedUVEdges.numberSet as string) + ", selected " + (picked as string) + ", made " + (seams as string) + ")"
+                )
+            )
+            -- Last way: split the UVs along the planned edges. Unfold opens
+            -- along existing cuts just as it does along seams.
+            if not worked do
+            (
+                local why = quietReason
+                try
+                (
+                    undo "Auto UV" on
+                    (
+                        uv.setTVSubObjectMode 2
+                        uv.selectEdges seamSuggestedUVEdges
+                        uv.breakSelected()
+                    )
+                    local state = autoCompareCuts()
+                    format "[Unfold UV] AUTO UV direct split: % planned seams still closed, % extra cuts\n" state[2] state[1]
+                    worked = (state[1] == 0 and state[2] == 0)
+                )
+                catch(format "[Unfold UV] AUTO UV direct split: %\n" (getCurrentException()))
+                quietReason = if worked then "" else why
+            )
+            worked
+        )
+
+        -- Seams and unfold for one object: #(worked, note).
+        fn autoUnfoldObject node askFirst =
+        (
+            local hadUnwrap = (autoFindUnwrap node) > 0
+            local renewed = false
+            local note = autoPrepare node false
+            local stopped = false
+            if note == "" do note = autoActivate node
+            if note == "" do note = autoAnalyse()
+            -- A primitive that cannot be read is tried once more as a poly.
+            if note != "" and not hadUnwrap do
+            (
+                local why = note
+                format "[Unfold UV] AUTO UV: % - trying again as poly\n" note
+                note = autoPrepare node true asPoly:true
+                if note == "" do note = autoActivate node
+                if note == "" do note = autoAnalyse()
+                if note != "" do note = why
+            )
+            if note == "" do
+            (
+                if (autoCompareCuts())[1] > 0 do
+                (
+                    local go = true
+                    if askFirst do go = queryBox "This object already has cut UVs. Auto UV will replace them.\n\nContinue?" title:"Unfold UV - Auto UV" beep:false
+                    if not go then
+                    (
+                        note = "cancelled, UVs left as they were"
+                        stopped = true
+                    )
+                    else
+                    (
+                        renewed = true
+                        note = autoPrepare node true
+                        if note == "" do note = autoActivate node
+                        if note == "" do note = autoAnalyse()
+                        if note == "" do if (autoCompareCuts())[1] > 0 do note = "old UV cuts could not be cleared"
+                    )
+                )
+            )
+            if note == "" do
+            (
+                quietReason = ""
+                local worked = true
+                if seamSuggestedGeomPairs.count > 0 do worked = autoCreate()
+                -- An old Unwrap can refuse seams where a new one accepts them. Its
+                -- UVs are in one piece here (cut ones were asked about above).
+                if not worked and not renewed do
+                (
+                    local why = quietReason
+                    format "[Unfold UV] AUTO UV: this Unwrap accepts no seams, trying a new one\n"
+                    note = autoPrepare node true asPoly:true
+                    if note == "" do note = autoActivate node
+                    if note == "" do note = autoAnalyse()
+                    if note == "" then worked = autoCreate()
+                    else quietReason = why + "; " + note
+                    note = ""
+                )
+                if worked do
+                (
+                    worked = runUnfold3D optimizeOnly:false
+                    -- Some Max versions only unfold while the UV Editor is open.
+                    if worked do if (autoCompareCuts())[2] > 0 do
+                    (
+                        try(uv.edit())catch()
+                        worked = runUnfold3D optimizeOnly:false
+                        if worked do if (autoCompareCuts())[2] > 0 do
+                        (
+                            worked = false
+                            quietReason = "Unfold did not open every seam"
+                        )
+                    )
+                )
+                if not worked do note = if quietReason != "" then quietReason else "Create or Unfold did not finish"
+            )
+            #(note == "", note, stopped)
+        )
+
+        -- Move and scale every UV: p becomes (p - origin) * factor + target.
+        fn autoTransform positions origin factor target =
+        (
+            undo "Auto UV" on with redraw off
+            (
+                for t = 1 to positions.count where positions[t] != undefined do
+                (
+                    local p = positions[t]
+                    positions[t] = [(p.x - origin.x) * factor + target, (p.y - origin.y) * factor + target, p.z]
+                    uv.setVertexPosition 0 t positions[t]
+                )
+            )
+        )
+
+        -- Same density on every piece, then pack. density is UV units per scene
+        -- unit. Returns #(density after packing, width of the packed layout).
+        fn autoDensityPack density =
+        (
+            local node = activeUnwrapNode()
+            local faces = UnfoldUV_V59_ReadFaces uv
+            local positions = UnfoldUV_V59_ReadPositions uv faces
+            local pts = UnfoldUV_V59_ReadPoints node faces
+            if pts == undefined do throw "the mesh and its Unwrap UVW no longer match"
+            local grouped = UnfoldUV_V59_Pieces faces byVertex:true
+            local flat = UnfoldUV_V59_Measure faces positions pts 2048 overlaps:false
+            local total = 0.0
+            for piece in flat[8] do total += piece[2]
+            if total <= 0.0 do throw "the mesh has no surface area"
+            local goal = if density == undefined then sqrt (0.5 / total) else density
+
+            local uvArea = for i = 1 to grouped[2] collect 0.0
+            local realArea = for i = 1 to grouped[2] collect 0.0
+            local owner = #()
+            for f = 1 to faces.count where grouped[1][f] > 0 do
+            (
+                local g = grouped[1][f]
+                local ts = faces[f][2]
+                local gs = faces[f][1]
+                local o = positions[ts[1]]
+                local c = pts[gs[1]]
+                local s = 0.0
+                local sum = [0.0, 0.0, 0.0]
+                for k = 2 to ts.count - 1 do
+                (
+                    local a = positions[ts[k]]
+                    local b = positions[ts[k + 1]]
+                    s += 0.5 * ((a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y))
+                    sum += cross (pts[gs[k]] - c) (pts[gs[k + 1]] - c)
+                )
+                uvArea[g] += abs s
+                realArea[g] += 0.5 * (length sum)
+                for t in ts do owner[t] = g
+            )
+            undo "Auto UV" on with redraw off
+            (
+                for t = 1 to positions.count where positions[t] != undefined do
+                (
+                    local g = owner[t]
+                    if uvArea[g] > 0.0 and realArea[g] > 0.0 do
+                    (
+                        -- Pieces may land on each other here; packing separates them.
+                        positions[t] = positions[t] * (goal * (sqrt (realArea[g] / uvArea[g])))
+                        uv.setVertexPosition 0 t positions[t]
+                    )
+                )
+            )
+
+            local oldRescale = undefined
+            try(oldRescale = uv.GetPackRescaleCluster())catch(oldRescale = undefined)
+            try(uv.SetPackRescaleCluster false)catch()
+            uv.setTVSubObjectMode 3
+            uv.selectFaces #{}
+            undo "Auto UV" on (uv.pack 3 spn_spacing.value false cb_arrRotate.checked true)
+            if oldRescale != undefined do try(uv.SetPackRescaleCluster oldRescale)catch()
+
+            positions = UnfoldUV_V59_ReadPositions uv faces
+            local packed = UnfoldUV_V59_Measure faces positions pts 2048 overlaps:false
+            local uvTotal = 0.0
+            local origin = [1e30, 1e30, 0.0]
+            local far = [-1e30, -1e30, 0.0]
+            for piece in packed[8] do
+            (
+                uvTotal += piece[1]
+                origin = [amin origin.x piece[3].x, amin origin.y piece[3].y, 0.0]
+                far = [amax far.x piece[4].x, amax far.y piece[4].y, 0.0]
+            )
+            -- Measured, not assumed: some packers change the scale.
+            #(sqrt (uvTotal / total), (amax (far.x - origin.x) (far.y - origin.y)), positions, origin)
+        )
+
+        fn autoUsableNode node =
+        (
+            local usable = false
+            try
+            (
+                -- A spline counts only when it already carries an Unwrap UVW.
+                usable = isValidNode node and not node.isHidden and not node.isFrozen
+                if usable do usable = (autoFindUnwrap node) > 0 or (superClassOf node == GeometryClass and classOf node != TargetObject and canConvertTo node Editable_Mesh)
+            )
+            catch(usable = false)
+            usable
+        )
+
+        fn autoShortText txt =
+        (
+            local parts = filterString txt "\r\n"
+            local line = if parts.count > 0 then parts[parts.count] else ""
+            if parts.count > 1 and line.count < 30 do line = parts[1] + " " + line
+            line
+        )
+
+        fn runAutoUV =
+        (
+            if isBusy or autoRunning then false
+            else
+            (
+                local before = for o in selection collect o
+                local nodes = for o in before where autoUsableNode o collect o
+                local go = true
+                local replaceOld = true
+                if nodes.count < 1 then
+                (
+                    messageBox "Select one or more mesh objects, then press Auto UV." title:"Unfold UV - Auto UV"
+                    go = false
+                )
+                else if nodes.count == 1 then
+                (
+                    if seamHasCustom and seamShownNode == nodes[1] do
+                        go = queryBox "You added seams by hand on this object. Auto UV plans new seams and replaces them.\n\nContinue?" title:"Unfold UV - Auto UV" beep:false
+                )
+                else
+                (
+                    local had = 0
+                    for o in nodes do if (autoFindUnwrap o) > 0 do had += 1
+                    if had > 0 do
+                    (
+                        local answer = yesNoCancelBox ((had as string) + " of " + (nodes.count as string) + " objects already have an Unwrap UVW.\n\nYes = unwrap them again, replacing their UVs\nNo = leave those alone and do only the others") title:"Unfold UV - Auto UV"
+                        if answer == #cancel do go = false
+                        if answer == #no do replaceOld = false
+                    )
+                )
+                if go do if (nativeAutoSeamFindWorker()) == undefined do
+                (
+                    messageBox "RotateUV_AutoSeam.exe was not found. Place it beside this script or in Scripts/UnfoldUV." title:"Unfold UV - Auto UV"
+                    go = false
+                )
+
+                if go do
+                (
+                    autoRunning = true
+                    quietMode = true
+                    local single = (nodes.count == 1)
+                    local rows = #()
+                    local jobs = #()
+                    local doneMods = #()
+                    local cancelled = false
+                    local userStopped = false
+                    local t0 = timeStamp()
+                    -- No progress bar: Max locks its panels while one is showing.
+                    local grouped = false
+                    try
+                    (
+                        theHold.SuperBegin()
+                        grouped = true
+                    )
+                    catch()
+                    try(pushPrompt "Auto UV...")catch()
+                    try
+                    (
+                        (
+                            -- First pass: seams, unfold and a trial pack of each object.
+                            for i = 1 to nodes.count while not cancelled do
+                            (
+                                local node = nodes[i]
+                                try(replacePrompt ("Auto UV: " + (i as string) + " of " + (nodes.count as string) + "   " + node.name + "   (hold Esc to stop)"))catch()
+                                local index = autoFindUnwrap node
+                                local twin = if index > 0 then findItem doneMods node.modifiers[index] else 0
+                                if twin > 0 then append rows #(node, "OK", "shares its UVs with another selected object")
+                                else if index > 0 and not replaceOld then append rows #(node, "SKIPPED", "already had an Unwrap UVW")
+                                else
+                                (
+                                    local outcome = #(false, "", false)
+                                    try
+                                    (
+                                        outcome = autoUnfoldObject node single
+                                        if outcome[1] do
+                                        (
+                                            append doneMods uv
+                                            local info = autoDensityPack undefined
+                                            -- The density at which this object just fills 0 to 1.
+                                            append jobs #(node, info[1], info[2], info[1] / (info[2] + spn_spacing.value))
+                                        )
+                                    )
+                                    catch(outcome = #(false, getCurrentException(), false))
+                                    if outcome[3] do userStopped = true
+                                    -- Leave a failed object as it was found.
+                                    if not outcome[1] and index == 0 and isValidNode node do
+                                    (
+                                        try
+                                        (
+                                            if node.modifiers.count >= 2 do if classOf node.modifiers[1] == Unwrap_UVW and node.modifiers[2].name == "Auto UV Base" do
+                                            (
+                                                deleteModifier node 1
+                                                autoRemoveOwn node
+                                            )
+                                        )
+                                        catch()
+                                    )
+                                    if not outcome[1] do append rows #(node, (if outcome[3] then "SKIPPED" else "FAILED"), autoShortText outcome[2])
+                                )
+                                try(if keyboard.escPressed do cancelled = true)catch()
+                            )
+
+                            -- Second pass: one density for all, so the largest object
+                            -- fills its square and the others keep the same pixels.
+                            local density = undefined
+                            for j in jobs do if density == undefined or j[4] < density do density = j[4]
+                            for i = 1 to jobs.count do
+                            (
+                                local job = jobs[i]
+                                try
+                                (
+                                    local problem = autoActivate job[1]
+                                    if problem != "" do throw problem
+                                    local ratio = density / job[2]
+                                    -- Spacing is in UV units, so a layout that shrinks a
+                                    -- lot is packed again instead of scaled down.
+                                    if ratio < 0.8 * (job[4] / job[2]) do autoDensityPack density
+                                    local faces = UnfoldUV_V59_ReadFaces uv
+                                    local positions = UnfoldUV_V59_ReadPositions uv faces
+                                    local pts = UnfoldUV_V59_ReadPoints job[1] faces
+                                    local now = UnfoldUV_V59_Measure faces positions pts 2048 overlaps:false
+                                    local uvTotal = 0.0
+                                    local total = 0.0
+                                    local origin = [1e30, 1e30, 0.0]
+                                    for piece in now[8] do
+                                    (
+                                        uvTotal += piece[1]
+                                        total += piece[2]
+                                        origin = [amin origin.x piece[3].x, amin origin.y piece[3].y, 0.0]
+                                    )
+                                    autoTransform positions origin (density / (sqrt (uvTotal / total))) (0.5 * spn_spacing.value)
+                                    try(uv.updateMap())catch()
+                                    try(uv.invalidateView())catch()
+
+                                    local r = UnfoldUV_V59_Measure faces positions pts (UnfoldUV_V59_TextureSize())
+                                    UnfoldUV_V59_Last = #(job[1], uv, r, faces.count)
+                                    local outside = false
+                                    for piece in r[8] do if piece[4].x > 1.001 or piece[4].y > 1.001 do outside = true
+                                    local txt = (r[6] as string) + (if r[6] == 1 then " piece" else " pieces") + ", stretch " + (formattedPrint r[5] format:".2f")
+                                    if not r[1].isEmpty do txt += ", " + (r[1].numberSet as string) + " flipped"
+                                    if not r[2].isEmpty do txt += ", " + (r[2].numberSet as string) + " overlapping"
+                                    if not r[3].isEmpty do txt += ", " + (r[3].numberSet as string) + " stretched"
+                                    if not r[4].isEmpty do txt += ", " + (r[4].numberSet as string) + " tiny"
+                                    if outside do txt += ", outside the UV square"
+                                    local clean = r[1].isEmpty and r[2].isEmpty and r[3].isEmpty and r[4].isEmpty and not outside
+                                    append rows #(job[1], (if clean then "OK" else "CHECK"), txt)
+                                )
+                                catch(append rows #(job[1], "FAILED", autoShortText (getCurrentException())))
+                            )
+                            if density != undefined do
+                            (
+                                local perCm = density * (UnfoldUV_V59_TextureSize()) * (UnfoldUV_V52_UnitScale 1)
+                                format "[Unfold UV] AUTO UV density: % px/cm on a % texture\n" perCm (UnfoldUV_V59_TextureSize())
+                            )
+                        )
+                    )
+                    catch
+                    (
+                        format "[Unfold UV] AUTO UV error: %\n" (getCurrentException())
+                        append rows #(nodes[1], "FAILED", autoShortText (getCurrentException()))
+                    )
+                    try(popPrompt())catch()
+                    if grouped do try(theHold.SuperAccept "Auto UV")catch()
+                    quietMode = false
+                    autoRunning = false
+                    for o in nodes do
+                    (
+                        local listed = false
+                        for r in rows while not listed do if r[1] == o do listed = true
+                        if not listed do append rows #(o, "SKIPPED", "stopped before this object")
+                    )
+                    for r in rows do format "[Unfold UV] AUTO UV %: % - %\n" r[2] (try(r[1].name)catch("?")) r[3]
+                    format "[Unfold UV] AUTO UV total: % objects, % s\n" nodes.count ((timeStamp() - t0) / 1000.0)
+                    UnfoldUV_V59_Rows = rows
+
+                    if single then
+                    (
+                        if rows[1][2] == "OK" or rows[1][2] == "CHECK" then
+                        (
+                            try(uv.edit())catch()
+                            if rows[1][2] == "CHECK" do UnfoldUV_V59_SelectProblem 5
+                            showCheckWindow "Auto UV finished"
+                            setStatus "Auto UV done."
+                        )
+                        else
+                        (
+                            setStatus "Auto UV stopped."
+                            if not userStopped do messageBox ("Auto UV could not finish.\n\n" + rows[1][3]) title:"Unfold UV - Auto UV"
+                        )
+                    )
+                    else
+                    (
+                        local still = for o in before where isValidNode o collect o
+                        select still
+                        setStatus "Auto UV done."
+                        try(destroyDialog rol_UnfoldUV_Report)catch()
+                        createDialog rol_UnfoldUV_Report 420 318 style:#(#style_titlebar, #style_sysmenu, #style_toolwindow) parent:(windows.getMAXHWND()) lockWidth:true lockHeight:true
+                    )
+                )
+                go
+            )
+        )
+
+        ----------------------------------------------------------------------
+        -- Remembered settings. The timer saves them shortly after a change.
+        ----------------------------------------------------------------------
+        fn settingsFile = ((getDir #plugcfg) + "\\UnfoldUV.ini")
+
+        fn settingsNow =
+        (
+            local s = #()
+            append s #("Main", "Mode", rb_workMode.state as string)
+            append s #("Main", "Rotate", cb_arrRotate.checked as string)
+            append s #("Main", "Rescale", cb_arrRescale.checked as string)
+            append s #("Main", "FillGaps", cb_fillGaps.checked as string)
+            append s #("Main", "Space", spn_spacing.value as string)
+            append s #("Main", "Angle", spn_customAngle.value as string)
+            local isOpen = false
+            try(isOpen = rol_UnfoldUV_Density.open)catch()
+            if isOpen do
+            (
+                append s #("PixelDensity", "Width", rol_UnfoldUV_Density.spn_textureWidth.value as string)
+                append s #("PixelDensity", "Height", rol_UnfoldUV_Density.spn_textureHeight.value as string)
+                append s #("PixelDensity", "Unit", rol_UnfoldUV_Density.ddl_densityUnit.selection as string)
+                append s #("PixelDensity", "Target", rol_UnfoldUV_Density.spn_targetDensity.value as string)
+            )
+            isOpen = false
+            try(isOpen = rol_UnfoldUV_Stitch.open)catch()
+            if isOpen do
+            (
+                append s #("Stitch", "Align", rol_UnfoldUV_Stitch.chk_stitchAlign.checked as string)
+                append s #("Stitch", "Bias", rol_UnfoldUV_Stitch.spn_stitchBias.value as string)
+                append s #("Stitch", "Scope", rol_UnfoldUV_Stitch.ddl_stitchScope.selection as string)
+                append s #("Stitch", "MaxJoins", rol_UnfoldUV_Stitch.spn_maxJoins.value as string)
+                append s #("Stitch", "Confirm", rol_UnfoldUV_Stitch.chk_confirmMulti.checked as string)
+            )
+            s
+        )
+
+        fn settingsSave =
+        (
+            local file = settingsFile()
+            for s in settingsNow() do
+            (
+                if (getINISetting file s[1] s[2]) != s[3] do setINISetting file s[1] s[2] s[3]
+            )
+        )
+
+        -- Every quarter second: compare only. Write once a change has settled.
+        fn settingsWatch =
+        (
+            if not isBusy and not autoRunning do
+            (
+                local text = ""
+                for s in settingsNow() do text += s[1] + s[2] + s[3] + "|"
+                if text != settingsSaved do
+                (
+                    if text == settingsSeen do
+                    (
+                        settingsSave()
+                        settingsSaved = text
+                    )
+                )
+                settingsSeen = text
+            )
+        )
+
+        fn settingsLoad =
+        (
+            local file = settingsFile()
+            local v = getINISetting file "Main" "Mode"
+            if v == "1" or v == "2" do rb_workMode.state = v as integer
+            v = getINISetting file "Main" "Rotate"
+            if v == "true" or v == "false" do cb_arrRotate.checked = (v == "true")
+            v = getINISetting file "Main" "Rescale"
+            if v == "true" or v == "false" do cb_arrRescale.checked = (v == "true")
+            v = getINISetting file "Main" "FillGaps"
+            if v == "true" or v == "false" do cb_fillGaps.checked = (v == "true")
+            v = getINISetting file "Main" "Space"
+            if v != "" do if (v as float) != undefined do spn_spacing.value = v as float
+            v = getINISetting file "Main" "Angle"
+            if v != "" do if (v as float) != undefined do spn_customAngle.value = v as float
+        )
+
         -- Events
         ----------------------------------------------------------------------
         on chk_capture changed state do
@@ -5689,6 +7081,9 @@ fn RotateUV_Open =
             )
         )
 
+        on btn_autoUV pressed do runAutoUV()
+        on btn_uvCheck pressed do runUVCheck()
+
         on btn_alignHoriz pressed do alignCurrentSelection #horizontal
         on btn_alignVert pressed do alignCurrentSelection #vertical
         on btn_alignBottom pressed do alignShellBounds #bottom
@@ -5711,7 +7106,7 @@ fn RotateUV_Open =
             else
             (
                 local sidePos = undefined
-                try(sidePos = (getDialogPos rol_RotateUV) + [125, 271])catch()
+                try(sidePos = (getDialogPos rol_RotateUV) + [125, 316])catch()
                 if sidePos == undefined then
                     createDialog rol_UnfoldUV_Density 278 172 style:#(#style_titlebar, #style_sysmenu, #style_toolwindow) parent:(windows.getMAXHWND()) lockWidth:true lockHeight:true
                 else
@@ -5727,7 +7122,11 @@ fn RotateUV_Open =
         on btn_projBox changed state do v58Projection 4
 
         -- V5.8 UV selection modes; Element uses native get/setTVElementMode.
-        on tmr_selectionSync tick do try(v58SyncSelectionButtons())catch()
+        on tmr_selectionSync tick do
+        (
+            try(v58SyncSelectionButtons())catch()
+            try(settingsWatch())catch()
+        )
         on btn_selVertex changed state do v58Selection 1
         on btn_selEdge changed state do v58Selection 2
         on btn_selFace changed state do v58Selection 3
@@ -5767,6 +7166,9 @@ fn RotateUV_Open =
 
         on rol_RotateUV close do
         (
+            try(settingsSave())catch()
+            try(destroyDialog rol_UnfoldUV_Check)catch()
+            try(destroyDialog rol_UnfoldUV_Report)catch()
             try(destroyDialog rol_UnfoldUV_Stitch)catch()
             try(destroyDialog rol_UnfoldUV_Density)catch()
         )
@@ -5776,6 +7178,8 @@ fn RotateUV_Open =
             messageBox (
                 "Unfold UV\n\n" +
                 "CONTROL                     FUNCTION\n" +
+                "Auto UV                      Seams, unfold, same density and pack. Works on all selected objects\n" +
+                "Check                        Find and select flipped, overlapping, stretched or tiny UVs\n" +
                 "Auto - Compact Fit           Best compact orientation per target shell\n" +
                 "Manual - Selected Edge       Selected edge controls alignment\n" +
                 "Capture Islands              Stores current shell scope for repeated rotation\n" +
@@ -5850,6 +7254,7 @@ fn RotateUV_Open =
             lbl_credit.backColor = (dotNetClass "System.Drawing.Color").FromArgb 68 68 68
             lbl_credit.font = dotNetObject "System.Drawing.Font" "Segoe UI" 6.5
             setStatus "Ready."
+            try(settingsLoad())catch()
         )
     )
 
@@ -5886,6 +7291,21 @@ fn RotateUV_Open =
         on btn_stitchSetup pressed do UnfoldUV_V51_StitchDialog()
         on rol_UnfoldUV_Stitch open do
         (
+            try
+            (
+                local file = (getDir #plugcfg) + "\\UnfoldUV.ini"
+                local v = getINISetting file "Stitch" "Align"
+                if v == "true" or v == "false" do chk_stitchAlign.checked = (v == "true")
+                v = getINISetting file "Stitch" "Bias"
+                if v != "" do if (v as float) != undefined do spn_stitchBias.value = v as float
+                v = getINISetting file "Stitch" "Scope"
+                if v == "1" or v == "2" do ddl_stitchScope.selection = v as integer
+                v = getINISetting file "Stitch" "MaxJoins"
+                if v != "" do if (v as integer) != undefined do spn_maxJoins.value = v as integer
+                v = getINISetting file "Stitch" "Confirm"
+                if v == "true" or v == "false" do chk_confirmMulti.checked = (v == "true")
+            )
+            catch()
             lbl_stitchStatus.text = "Ready."
             lbl_stitchStatus.autoSize = false
             lbl_stitchStatus.textAlign = (dotNetClass "System.Drawing.ContentAlignment").MiddleLeft
@@ -5917,6 +7337,23 @@ fn RotateUV_Open =
         button btn_densityApply "Apply Density" pos:[145,110] width:121 height:24 tooltip:"Apply Density"
         label lbl_densityStatus "Ready. Select a UV shell." pos:[10,143] width:260 height:20
 
+        on rol_UnfoldUV_Density open do
+        (
+            try
+            (
+                local file = (getDir #plugcfg) + "\\UnfoldUV.ini"
+                local v = getINISetting file "PixelDensity" "Width"
+                if v != "" do if (v as integer) != undefined do spn_textureWidth.value = v as integer
+                v = getINISetting file "PixelDensity" "Height"
+                if v != "" do if (v as integer) != undefined do spn_textureHeight.value = v as integer
+                v = getINISetting file "PixelDensity" "Unit"
+                if v == "1" or v == "2" do ddl_densityUnit.selection = v as integer
+                v = getINISetting file "PixelDensity" "Target"
+                if v != "" do if (v as float) != undefined do spn_targetDensity.value = v as float
+            )
+            catch()
+        )
+
         on btn_densityGet pressed do
         (
             local info = UnfoldUV_V52_Measure spn_textureWidth.value spn_textureHeight.value ddl_densityUnit.selection
@@ -5943,10 +7380,97 @@ fn RotateUV_Open =
         )
     )
 
+    -- V5.9 result window of UV Check. One row per kind of problem.
+    rollout rol_UnfoldUV_Check "Unfold UV - UV Check"
+    (
+        label lbl_head "" pos:[10,8] width:216 height:15
+        label lbl_info "" pos:[10,25] width:216 height:15
+        label lbl_row1 "" pos:[10,52] width:146 height:15
+        button btn_row1 "Select" pos:[162,48] width:64 height:22 tooltip:"Select Flipped"
+        label lbl_row2 "" pos:[10,78] width:146 height:15
+        button btn_row2 "Select" pos:[162,74] width:64 height:22 tooltip:"Select Overlapping"
+        label lbl_row3 "" pos:[10,104] width:146 height:15
+        button btn_row3 "Select" pos:[162,100] width:64 height:22 tooltip:"Select Stretched"
+        label lbl_row4 "" pos:[10,130] width:146 height:15
+        button btn_row4 "Select" pos:[162,126] width:64 height:22 tooltip:"Select Tiny"
+        button btn_all "Select All" pos:[10,156] width:105 height:24 tooltip:"Select All Problems"
+        button btn_again "Check Again" pos:[121,156] width:105 height:24 tooltip:"Check Again"
+        label lbl_foot "" pos:[10,190] width:216 height:15
+
+        fn showResult headline =
+        (
+            local last = UnfoldUV_V59_Last
+            if last != undefined do
+            (
+                local r = last[3]
+                local names = #("Flipped", "Overlapping", "Stretched over 2x", "Tiny (under 4 px)")
+                local rows = #(lbl_row1, lbl_row2, lbl_row3, lbl_row4)
+                local buttons = #(btn_row1, btn_row2, btn_row3, btn_row4)
+                local problems = 0
+                for i = 1 to 4 do
+                (
+                    local n = r[i].numberSet
+                    problems += n
+                    rows[i].text = names[i] + ": " + (n as string)
+                    buttons[i].enabled = (n > 0)
+                )
+                btn_all.enabled = (problems > 0)
+                local mood = if problems == 0 then "No problems found" else "Needs a look (polygons):"
+                lbl_head.text = if headline == "" then mood else headline + " - " + (toLower mood)
+                lbl_info.text = (r[6] as string) + (if r[6] == 1 then " piece" else " pieces") + ", worst stretch " + (if r[9] then (formattedPrint r[5] format:".2f") + "x" else "unknown")
+                lbl_foot.text = if not r[9] then "Mesh changed under Unwrap: no stretch" else if not r[7] then "Very dense: overlap check stopped early" else "Object: " + (try(last[1].name)catch("?"))
+            )
+        )
+
+        fn pick which =
+        (
+            if not (UnfoldUV_V59_SelectProblem which) do lbl_foot.text = "The UVs changed. Press Check Again."
+        )
+
+        on btn_row1 pressed do pick 1
+        on btn_row2 pressed do pick 2
+        on btn_row3 pressed do pick 3
+        on btn_row4 pressed do pick 4
+        on btn_all pressed do pick 5
+        on btn_again pressed do rol_RotateUV.runUVCheck()
+    )
+
+    -- V5.9 report after Auto UV on several objects.
+    rollout rol_UnfoldUV_Report "Unfold UV - Auto UV Report"
+    (
+        label lbl_head "" pos:[10,8] width:400 height:15
+        listBox lst_rows "" pos:[10,28] width:400 height:18
+        label lbl_foot "Click a line to select that object." pos:[10,294] width:290 height:15
+        button btn_check "UV Check" pos:[318,288] width:92 height:24 tooltip:"UV Check"
+
+        on rol_UnfoldUV_Report open do
+        (
+            -- Objects needing attention come first.
+            local order = #("FAILED", "CHECK", "SKIPPED", "OK")
+            local sorted = #()
+            for state in order do for r in UnfoldUV_V59_Rows where r[2] == state do append sorted r
+            UnfoldUV_V59_Rows = sorted
+            lst_rows.items = for r in sorted collect (r[2] + "   " + (try(r[1].name)catch("deleted")) + "   " + r[3])
+            lst_rows.selection = 0
+            local counts = for state in order collect (for r in sorted where r[2] == state collect r).count
+            lbl_head.text = (sorted.count as string) + " objects:  " + (counts[4] as string) + " OK,  " + (counts[2] as string) + " to check,  " + (counts[1] as string) + " failed,  " + (counts[3] as string) + " skipped"
+            btn_check.enabled = false
+        )
+
+        on lst_rows selected i do
+        (
+            local node = undefined
+            if i > 0 and i <= UnfoldUV_V59_Rows.count do node = UnfoldUV_V59_Rows[i][1]
+            btn_check.enabled = (isValidNode node)
+            if isValidNode node do select node
+        )
+        on btn_check pressed do rol_RotateUV.runUVCheck()
+    )
+
     -- Keep Unfold UV independent from the floating UV Editor.
     -- Parenting to the main 3ds Max window means closing Edit UVWs will not
     -- destroy this tool window.
-    createDialog rol_RotateUV 116 758 \
+    createDialog rol_RotateUV 116 803 \
         style:#(#style_titlebar, #style_sysmenu, #style_toolwindow) \
         parent:(windows.getMAXHWND()) lockWidth:true lockHeight:true
 

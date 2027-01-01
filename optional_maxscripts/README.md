@@ -10,7 +10,7 @@ stopped being obvious which script was the live one. The version lives inside
 the file and in git history; the filename stays put so that "run Unfold_UV.ms"
 is true forever and the update procedure below never changes.
 
-Current contents: Unfold UV V5.8.1 integrated with native AutoSeam V4.0.4.12.
+Current contents: Unfold UV V5.9.3 integrated with native AutoSeam V4.0.4.13.
 Updated 30 Dec 2026: faster Auto Seam (only edges near a seam are searched, and
 Create reuses the Analyse result), new tool names, name-only tooltips. The
 export now accepts gaps in Unwrap vertex numbers, as left by a chamfer. To time the original full search, type
@@ -19,6 +19,13 @@ export now accepts gaps in Unwrap vertex numbers, as left by a chamfer. To time 
 Create Auto Seam adds newly picked edges to the existing seams. After Preview or
 a custom Create every seam is selected, so Ctrl+click adds and Alt+click
 removes. Analyse followed by Create starts again and replaces all seams.
+
+V5.9 adds two buttons. **Auto UV** plans the seams, unfolds, gives every piece
+the same density and packs, on all selected objects. An object without an Unwrap
+gets a planar "Auto UV Base" map and an Unwrap UVW; old cut UVs are replaced only
+after a question. Several objects share one density and get a report. **Check**
+finds and selects flipped, overlapping, stretched (over 2x) and tiny (under 4
+pixels) UVs. Settings are kept in `UnfoldUV.ini` in the Max plugcfg folder.
 
 ## Install
 

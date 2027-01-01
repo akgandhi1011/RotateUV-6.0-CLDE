@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-#define RUV_AUTOSEAM_VERSION "4.0.4.12-optionA-rc1"
+#define RUV_AUTOSEAM_VERSION "4.0.4.13-optionA-rc1"
 // Build switch: repair every path, or only the unrecognized fallback.
 #ifndef RUV_DISK_REPAIR_ALL
 #define RUV_DISK_REPAIR_ALL 1
@@ -2979,7 +2979,9 @@ static std::set<EdgeKey> planFeatureAware(const ObjMesh&m,const MeshTopo&t,const
     // First of all: a block on a box face is also a stack of parallel rings, which
     // others read as a tube or a shaft, and a rounded box ignores what stands on it.
     // Before even that: a lid with a hair-thin groove keeps the groove.
-    if((matched=tryLiddedWall(m,t,comp,structured,true))) path="lidded-wall";
+    // An exact rounded box cannot be anything else, whatever its segments.
+    if(g_roundedBoxSeams && (matched=ruvTryExactRoundedBox(m,t,comp,structured))) path="rounded-box-region-net";
+    if(!matched && (matched=tryLiddedWall(m,t,comp,structured,true))) path="lidded-wall";
     if(!matched && (matched=tryRibbedPanels(m,t,comp,structured,true))) path="ribbed-panels";
     if(!matched && (matched=tryExtrudedBlocks(m,t,comp,structured,true))) path="extruded-blocks";
     // Stage 3: only a strongly recognized six-core rounded box may take the

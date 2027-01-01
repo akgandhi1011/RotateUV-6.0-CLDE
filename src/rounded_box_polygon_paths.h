@@ -10,9 +10,10 @@
 // general solver rather than receiving invented cuts. No new mesh vertices.
 static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
     const std::vector<int>&component,const RUVSurfaceReport&rep,
-    std::set<EdgeKey>&result)
+    std::set<EdgeKey>&result,double exactTolerance=0.0)
 {
-    if(!m.hasNgons || !rep.roundedBox || component.empty()) return false;
+    const bool exact=exactTolerance>0.0;
+    if(!m.hasNgons || !(rep.roundedBox||exact) || component.empty()) return false;
     const size_t nv=m.vertices.size();
     std::vector<unsigned char> used(nv,0);
     for(int f:component)for(const auto&corner:m.faces[f].c)used[corner.v-1]=1;
@@ -48,9 +49,11 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
     // middle fillet segment.  The old shortest-span rule is a deterministic
     // tie-break for N=1 (or genuinely ambiguous geometry), retaining the
     // established low-segment layout.
-    auto completeCrossSectionCycles=[&](int candidate)->int {
+    // Rings of the fillet itself (drawn in from the full outline) exist only along
+    // the extrusion axis; side segments add full-size rings along the others.
+    auto completeCrossSectionCycles=[&](int candidate,bool filletOnly)->int {
         const int a=(candidate+1)%3, b=(candidate+2)%3;
-        const double tol=std::max(scale*0.00012,span[candidate]*1.e-7);
+        const double tol=exact?scale*exactTolerance:std::max(scale*0.00012,span[candidate]*1.e-7);
         std::vector<std::vector<int>> planar(nv);
         for(const auto&e:m.sourceEdges){
             const int x=e.first-1, y=e.second-1;
@@ -79,23 +82,28 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
                 }
             }
             if(simple&&count>=8&&stationHi-stationLo<=tol*1.8&&
-               ahi-alo>=span[a]*0.65 && bhi-blo>=span[b]*0.65)++complete;
+               ahi-alo>=span[a]*0.65 && bhi-blo>=span[b]*0.65 &&
+               (!filletOnly||(ahi-alo<span[a]-tol && bhi-blo<span[b]-tol)))++complete;
         }
         return complete;
     };
     const int shortestAxis=(span[0]<=span[1] && span[0]<=span[2])?0:
                            ((span[1]<=span[2])?1:2);
     int axis=shortestAxis;
-    int bestRingCount=completeCrossSectionCycles(axis);
-    for(int a=0;a<3;++a)if(a!=axis){
-        const int rings=completeCrossSectionCycles(a);
-        if(rings>bestRingCount){bestRingCount=rings;axis=a;}
+    int bestRingCount=0;
+    for(const bool filletOnly:{true,false}){
+        bestRingCount=completeCrossSectionCycles(axis,filletOnly);
+        for(int a=0;a<3;++a)if(a!=axis){
+            const int rings=completeCrossSectionCycles(a,filletOnly);
+            if(rings>bestRingCount){bestRingCount=rings;axis=a;}
+        }
+        if(bestRingCount>0)break;
     }
     if(axis!=shortestAxis)
         diag("rounded-box: structural extrusion axis chosen by " +
              std::to_string(bestRingCount) + " complete native cross-section cycles");
     const int u=(axis+1)%3, w=(axis+2)%3;
-    const double at=std::max(scale*0.00012,span[axis]*1.e-7);
+    const double at=exact?scale*exactTolerance:std::max(scale*0.00012,span[axis]*1.e-7);
 
     // Recover the two straight-body stations from the actual long extrusion
     // edges. This provides the fillet radius/phase without counting segments.
@@ -113,10 +121,22 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
             bodyLo=std::min(coord[axis][a],coord[axis][b]);
         }
     }
+    // Side segments split that edge. The body is then the run of stations that
+    // still reach the full outline of the box.
+    {
+        double top=-1.e100,bottom=1.e100;
+        for(size_t v=0;v<nv;++v)if(used[v] &&
+            (std::abs(coord[u][v])>=high[u]-at || std::abs(coord[w][v])>=high[w]-at)){
+            top=std::max(top,coord[axis][v]);bottom=std::min(bottom,coord[axis][v]);
+        }
+        const bool agrees=axialLength<0 || (top>=bodyHi-at && bottom<=bodyLo+at);
+        if(agrees && top-bottom>span[axis]*0.05){axialLength=top-bottom;bodyHi=top;bodyLo=bottom;}
+    }
     if(axialLength<0)return false;
     const double rHi=high[axis]-bodyHi,rLo=bodyLo-low[axis];
     if(rHi<scale*1.e-4 || rLo<scale*1.e-4)return false;
-    if(rHi>span[axis]*0.45 || rLo>span[axis]*0.45)return false;
+    const double deepest=exact?0.499:0.45;
+    if(rHi>span[axis]*deepest || rLo>span[axis]*deepest)return false;
 
     // The maximum transverse extent of the flat cap polygon identifies the
     // inner rectangle. Every rounded cross-section lies outside this core.
@@ -128,7 +148,7 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
         core[1]=std::max(core[1],std::abs(coord[w][v]));
         ++capCount;
     }
-    if(capCount<4 || core[0]<scale*0.01 || core[1]<scale*0.01)return false;
+    if(capCount<4 || core[0]<scale*(exact?0.0005:0.01) || core[1]<scale*(exact?0.0005:0.01))return false;
 
     // A native ring is a simple connected polygon-edge cycle contained in one
     // axial plane. Mesh triangulation diagonals are never considered here.
@@ -208,6 +228,9 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
     // the exact 45-degree column wins. For odd N, one adjacent native-edge
     // column wins deterministically on both caps and on all corresponding
     // corners. Never create an edge across a quad just to hit 45 degrees.
+    const double ru=exact?0.5*span[u]-core[0]:1.0,rw=exact?0.5*span[w]-core[1]:1.0;
+    if(!(ru>0.)||!(rw>0.))return false;
+    const double inside=exact?0.15:std::min(rHi,rLo)*0.15;
     std::vector<std::vector<std::pair<int,double>>> cornerTop(4),cornerBottom(4);
     auto collect=[&](const Ring&r,
                      std::vector<std::vector<std::pair<int,double>>>&out){
@@ -217,8 +240,8 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
             const double du=su*coord[u][v]-core[0];
             const double dw=sw*coord[w][v]-core[1];
             if(du<-at*2||dw<-at*2)continue;
-            const double du0=std::max(0.,du),dw0=std::max(0.,dw);
-            if(std::hypot(du0,dw0)<std::min(rHi,rLo)*0.15)continue;
+            const double du0=std::max(0.,du)/ru,dw0=std::max(0.,dw)/rw;
+            if(std::hypot(du0,dw0)<inside)continue;
             const double phase=std::atan2(dw0,du0);
             out[idx].push_back({v,phase});
         }
@@ -264,9 +287,9 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
         auto vertexPhase=[&](int vertex,double &phi)->bool{
             if(su*coord[u][vertex]<core[0]-at*2 ||
                sw*coord[w][vertex]<core[1]-at*2)return false;
-            const double a=std::max(0.,su*coord[u][vertex]-core[0]);
-            const double b=std::max(0.,sw*coord[w][vertex]-core[1]);
-            if(std::hypot(a,b)<std::min(rHi,rLo)*0.15)return false;
+            const double a=std::max(0.,su*coord[u][vertex]-core[0])/ru;
+            const double b=std::max(0.,sw*coord[w][vertex]-core[1])/rw;
+            if(std::hypot(a,b)<inside)return false;
             phi=std::atan2(b,a);
             return std::abs(phi-chosenPhi)<angleTol;
         };
@@ -317,6 +340,130 @@ static bool ruvTryRingLockedNativePaths(const ObjMesh&m,const MeshTopo&t,
     diag("rounded-box: Option A locked two complete native cap loops and "
          "four continuous fillet columns, cuts="+std::to_string(result.size()));
     return true;
+}
+
+// The exact shape of a box with rounded edges and ball corners: every vertex lies
+// one fillet radius away from the same inner box. Holds for any fillet size and any
+// number of fillet or side segments, and for nothing that has something on it.
+static bool ruvExactRoundedBoxAxes(const ObjMesh&m,const MeshTopo&t,
+    const std::vector<int>&component,std::array<Vec3,3>&axes)
+{
+    if(component.size()<44)return false;
+    struct Direction {Vec3 n;double weight;int id;};
+    // The commonest directions, close ones joined: rounded coordinates split one
+    // flat face over several normals.
+    auto commonest=[](const std::vector<Direction>&all,size_t most){
+        std::map<std::array<long long,3>,Direction> byKey;
+        double total=0.;
+        for(const auto&x:all){
+            const double lead=std::abs(x.n.x)>1.e-4?x.n.x:(std::abs(x.n.y)>1.e-4?x.n.y:x.n.z);
+            const Vec3 n=x.n*(lead<0?-1.0:1.0);
+            const std::array<long long,3> key{{std::llround(n.x*500.),std::llround(n.y*500.),std::llround(n.z*500.)}};
+            auto &d=byKey.emplace(key,Direction{Vec3{},0.,x.id}).first->second;
+            d.n=d.n+n*x.weight;d.weight+=x.weight;total+=x.weight;
+        }
+        std::vector<Direction> raw,out;
+        for(const auto&kv:byKey)raw.push_back(kv.second);
+        auto order=[&](std::vector<Direction>&list){
+            std::sort(list.begin(),list.end(),[&](const Direction&a,const Direction&b){
+                const double x=std::round(a.weight/total*1.e6),y=std::round(b.weight/total*1.e6);
+                return x!=y?x>y:a.id<b.id;});
+        };
+        order(raw);
+        for(const auto&x:raw){
+            bool joined=false;
+            for(auto&d:out){
+                const double c=dot(norm(d.n),norm(x.n));
+                if(std::abs(c)>0.9997){d.n=d.n+x.n*(c<0?-1.0:1.0);d.weight+=x.weight;d.id=std::min(d.id,x.id);joined=true;break;}
+            }
+            if(!joined&&out.size()<most)out.push_back(x);
+        }
+        order(out);
+        for(auto&d:out)d.n=norm(d.n);
+        return out;
+    };
+    std::vector<Direction> all;
+    for(int f:component)all.push_back({t.faceNormal[f],t.faceArea[f],f});
+    std::vector<Direction> dirs=commonest(all,48);
+    // With a very large fillet the flat faces are tiny; the straight edges remain.
+    all.clear();
+    std::set<std::pair<int,int>> seenEdges;
+    for(int f:component)for(int k=0;k<3;++k){
+        int a=m.faces[f].c[k].v,b=m.faces[f].c[(k+1)%3].v;if(a>b)std::swap(a,b);
+        if(!m.sourceEdges.count({a,b})||!seenEdges.insert({a,b}).second)continue;
+        const Vec3 d=m.vertices[b-1]-m.vertices[a-1];const double l=len(d);
+        if(l>0)all.push_back({d/l,l,a});
+    }
+    for(const auto&x:commonest(all,48)){
+        bool known=false;
+        for(const auto&d:dirs)if(std::abs(dot(d.n,x.n))>0.9997)known=true;
+        if(!known)dirs.push_back(x);
+    }
+    if(dirs.size()<3)return false;
+    std::vector<int> verts;
+    {std::set<int> seen;for(int f:component)for(const auto&c:m.faces[f].c)seen.insert(c.v-1);verts.assign(seen.begin(),seen.end());}
+    auto fits=[&](const std::array<Vec3,3>&ax,double flat)->bool{
+        std::array<double,3> lo,hi,half,radius;
+        for(int a=0;a<3;++a){
+            lo[a]=1.e100;hi[a]=-1.e100;
+            for(int v:verts){const double d=dot(m.vertices[v],ax[a]);lo[a]=std::min(lo[a],d);hi[a]=std::max(hi[a],d);}
+            half[a]=0.5*(hi[a]-lo[a]);
+        }
+        const double size=2.*std::max({half[0],half[1],half[2]});
+        auto at=[&](int v,int a){return std::abs(dot(m.vertices[v],ax[a])-0.5*(lo[a]+hi[a]));};
+        for(int a=0;a<3;++a){ // how far the flat face of the next axis stops short
+            double reach=-1.;
+            for(int v:verts)if(at(v,(a+1)%3)>=half[(a+1)%3]-size*flat)reach=std::max(reach,at(v,a));
+            radius[a]=half[a]-reach;
+        }
+        // The three radii differ when the box was scaled unevenly afterwards.
+        const double least=std::min({radius[0],radius[1],radius[2]}),tol=std::max(least*0.015,size*4.e-4);
+        if(least<size*1.e-3)return false;
+        for(int a=0;a<3;++a)if(radius[a]>half[a]*0.998)return false;
+        for(int v:verts){
+            double d=0.;
+            for(int a=0;a<3;++a){const double over=std::max(0.,at(v,a)-(half[a]-radius[a]))/radius[a];d+=over*over;}
+            if(std::abs(std::sqrt(d)-1.)*least>tol)return false;
+        }
+        // Each flat face is a rectangle along the other two axes. Without this, a
+        // bar with wide flat chamfers also passes as a box turned by 45 degrees.
+        for(int a=0;a<3;++a){
+            const int b=(a+1)%3,c=(a+2)%3;
+            int corners=0;
+            for(int v:verts)if(at(v,a)>=half[a]-size*flat&&std::abs(at(v,b)-(half[b]-radius[b]))<=tol&&
+                               std::abs(at(v,c)-(half[c]-radius[c]))<=tol)++corners;
+            if(corners<8)return false;
+        }
+        return true;
+    };
+    int tries=0;
+    for(size_t i=0;i<dirs.size();++i)for(size_t j=i+1;j<dirs.size();++j){
+        if(std::abs(dot(dirs[i].n,dirs[j].n))>0.01)continue;
+        for(size_t k=j+1;k<dirs.size();++k){
+            if(std::abs(dot(dirs[i].n,dirs[k].n))>0.01||std::abs(dot(dirs[j].n,dirs[k].n))>0.01)continue;
+            if(++tries>1500)return false;
+            const std::array<Vec3,3> ax{{dirs[i].n,dirs[j].n,dirs[k].n}};
+            // Tight first: a fine fillet starts only a hair below the flat face.
+            for(const double flat:{1.e-6,2.e-5,1.e-4,3.e-4})if(fits(ax,flat)){axes=ax;return true;}
+        }
+    }
+    return false;
+}
+
+static bool ruvTryExactRoundedBox(const ObjMesh&m,const MeshTopo&t,
+    const std::vector<int>&component,std::set<EdgeKey>&cuts)
+{
+    if(!m.hasNgons)return false;
+    std::array<Vec3,3> axes;
+    if(!ruvExactRoundedBoxAxes(m,t,component,axes))return false;
+    RUVSurfaceReport rep=ruvRecognizeSurfaces(m,t,component);
+    // Its six planes can be the slanted fillet strips of an odd-segment box.
+    bool same=rep.roundedBox;
+    for(const auto&x:rep.axes)same=same&&std::max({std::abs(dot(x,axes[0])),std::abs(dot(x,axes[1])),std::abs(dot(x,axes[2]))})>0.999;
+    if(!same)rep.axes=axes;
+    for(const double tolerance:{1.e-6,1.e-5,4.e-5,1.2e-4,3.e-4})
+        if(ruvTryRingLockedNativePaths(m,t,component,rep,cuts,tolerance))return true;
+    return false;
 }
 
 // Topology-preserving rounded-box path candidate for n-gon OBJ input.

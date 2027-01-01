@@ -514,3 +514,24 @@ one. A rib is a strip under about 1.5 percent of the part's size wide, with a
 hard edge along it. Such a body opens as separate sides, not as one net, because
 ribs crossing a corner cannot fold flat with it. No other test model changes.
 Unfold_UV.ms is unchanged since V4.0.4.7.
+
+## V4.0.4.13 - ChamferBox: clean loops for every segment count
+
+A ChamferBox with length, width or height segments lost its clean loops at 3, 5,
+7, 8, 9 and 10 fillet segments. The clean-loop solver looked for one uncut edge
+along the body; side segments split that edge, so the older path finder took over
+and stepped sideways (odd counts) or round the corner (8 and above). Large fillets
+had the same effect, because their flat faces were too small to be recognised.
+
+- `ruvExactRoundedBoxAxes`: recognises the shape itself - every point one fillet
+  radius from the same inner box - for any fillet size, any segments, any rotation
+  and after uneven scaling. Only such a box takes this route.
+- The body is read from the outline, not from one long edge.
+- Changed on purpose: fillets over about 25% of the box, and long boxes at 2
+  segments, now give the same six panels as the other sizes.
+- `tests/test_chamferbox_segments.py`: 1344 boxes, 1 to 12 fillet segments
+  (V4.0.4.12 passes 299 of them). 99 of 100 other models are unchanged; the last
+  one has an equal, mirrored network.
+
+Not covered: very small boxes (under about 1 unit) exported with rounded
+coordinates can still fall back to the older path (5 of 600 random boxes).
