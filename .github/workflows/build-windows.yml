@@ -71,6 +71,8 @@ jobs:
           python -I tests/test_boxes_plates.py "$W"
           python -I tests/test_ribbed_panels.py "$W"
           python -I tests/test_chamferbox_segments.py "$W"
+          python -I tests/test_capped_tank.py "$W"
+          python -I tests/test_broken_models.py "$W" 600
           python -I tests/test_distortion.py
           # Development regression mode: existing defects remain visible.
           # A separate --strict run rejects known pre-existing UV defects.
